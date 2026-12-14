@@ -314,9 +314,9 @@ fun TextDialog(
                             Text(font ?: "Standard", maxLines = 1, fontFamily = tf?.let { FontFamily(it) })
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, modifier = Modifier.heightIn(max = 360.dp)) {
-                            DropdownMenuItem(text = { Text("+ Schrift laden (TTF/OTF) …") }, onClick = {
+                            DropdownMenuItem(text = { Text("+ Schrift laden (TTF, OTF, ZIP) …") }, onClick = {
                                 menu = false
-                                pickFont.launch(arrayOf("font/*", "application/x-font-ttf", "application/x-font-otf", "application/font-sfnt", "application/vnd.ms-opentype", "application/octet-stream", "*/*"))
+                                pickFont.launch(arrayOf("*/*"))
                             })
                             DropdownMenuItem(text = { Text("Standard") }, onClick = { menu = false; font = null })
                             families.forEach { f ->

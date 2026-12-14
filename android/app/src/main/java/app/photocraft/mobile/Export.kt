@@ -97,7 +97,7 @@ fun ExportSheet(baseName: String, onDismiss: () -> Unit, onResult: (String) -> U
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var format by rememberSaveable { mutableStateOf(ExportFormat.Jpg) }
-    var quality by remember { mutableFloatStateOf(10f) }
+    var quality by remember { mutableFloatStateOf(12f) }
     var busy by remember { mutableStateOf(false) }
 
     fun withExport(action: String, block: suspend (File) -> Unit) {

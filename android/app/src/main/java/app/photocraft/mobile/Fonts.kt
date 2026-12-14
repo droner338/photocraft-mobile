@@ -36,16 +36,49 @@ object FontStore {
         dir(context).listFiles()?.sortedBy { it.name }?.forEach { f -> runCatching { register(f) } }
     }
 
-    /** Schriftdatei übernehmen. Gibt die Familiennamen zurück; wirft bei ungültiger Datei. Blockiert. */
+    private val FONT_EXT = Regex(".*\\.(ttf|otf|ttc)$", RegexOption.IGNORE_CASE)
+
+    private fun safeName(name: String) = name.replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "schrift.ttf" }
+
+    /** Neue Datei in `files/fonts`, ohne eine bestehende zu überschreiben. */
+    private fun newTarget(context: Context, name: String): File {
+        val safe = safeName(name)
+        return File(dir(context), safe).let { if (it.exists()) File(dir(context), "${System.nanoTime()}-$safe") else it }
+    }
+
+    /** Kopie registrieren; bei ungültiger Schrift die eigene Kopie wieder entfernen. */
+    private fun keep(target: File): List<String> {
+        val names = runCatching { register(target) }.getOrDefault(emptyList())
+        if (names.isEmpty()) target.delete() // unsere eigene, gerade angelegte Kopie
+        return names
+    }
+
+    /**
+     * Schriftdatei übernehmen: TTF/OTF/TTC oder ein ZIP (z. B. von Google Fonts), aus dem alle Schriften
+     * übernommen werden. Gibt die Familiennamen zurück; wirft, wenn keine gültige Schrift dabei ist. Blockiert.
+     */
     fun import(context: Context, uri: Uri, displayName: String): List<String> {
         loadAll(context)
-        val safe = displayName.replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "schrift.ttf" }
-        val target = File(dir(context), safe).let { if (it.exists()) File(dir(context), "${System.currentTimeMillis()}-$safe") else it }
-        context.contentResolver.openInputStream(uri)!!.use { input -> target.outputStream().use { input.copyTo(it) } }
-        val names = runCatching { register(target) }.getOrDefault(emptyList())
-        if (names.isEmpty()) {
-            target.delete() // unsere eigene, gerade angelegte Kopie
-            error("Keine gültige Schriftdatei (TTF, OTF oder TTC)")
+        val bytes = context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+        val isZip = bytes.size > 4 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
+        val names = if (isZip) {
+            val found = mutableListOf<String>()
+            java.util.zip.ZipInputStream(bytes.inputStream()).use { zip ->
+                while (true) {
+                    val e = zip.nextEntry ?: break
+                    val base = e.name.substringAfterLast('/')
+                    if (e.isDirectory || !FONT_EXT.matches(base) || base.startsWith("._")) continue
+                    val target = newTarget(context, base)
+                    target.outputStream().use { zip.copyTo(it) }
+                    found += keep(target)
+                }
+            }
+            if (found.isEmpty()) error("Im ZIP ist keine Schrift (TTF, OTF oder TTC)")
+            found.distinct()
+        } else {
+            val target = newTarget(context, displayName)
+            target.writeBytes(bytes)
+            keep(target).ifEmpty { error("Keine gültige Schriftdatei (TTF, OTF, TTC oder ZIP)") }
         }
         return names
     }

@@ -18,6 +18,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -190,6 +191,8 @@ private class Mover {
     var pending = Offset.Zero
     var busy = false
     var key = ""
+    var rotation = 0f
+    var scale = 1f
 }
 
 private enum class Tool { View, Crop, Paint, Text }
@@ -330,17 +333,25 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         }
     }
 
-    // Text ziehen: Verschiebungen sammeln und nacheinander senden; ein gemeinsamer coalesce-Schlüssel
-    // macht die ganze Bewegung zu einem Rückgängig-Schritt.
+    // Text ziehen, drehen, skalieren: Änderungen sammeln und nacheinander senden; ein gemeinsamer
+    // coalesce-Schlüssel macht die ganze Geste zu einem Rückgängig-Schritt. Text bleibt dabei Vektor.
     val mover = remember { Mover() }
     fun pumpMove(id: Long) {
         if (mover.busy) return
         val ix = mover.pending.x.toInt()
         val iy = mover.pending.y.toInt()
-        if (ix == 0 && iy == 0) return
+        val rot = mover.rotation
+        val sc = mover.scale
+        val turn = kotlin.math.abs(rot) >= 0.3f
+        val grow = kotlin.math.abs(sc - 1f) >= 0.004f
+        if (ix == 0 && iy == 0 && !turn && !grow) return
         mover.pending -= Offset(ix.toFloat(), iy.toFloat())
+        val params = StringBuilder("""{"layer":$id,"dx":$ix,"dy":$iy,"coalesce":"${mover.key}"""")
+        if (turn) { params.append(""","rotate":$rot"""); mover.rotation = 0f }
+        if (grow) { params.append(""","scaleX":${sc * 100f},"scaleY":${sc * 100f}"""); mover.scale = 1f }
+        params.append(""","stepName":"Text verschieben"}""")
         mover.busy = true
-        runThen("layer.translate", """{"layer":$id,"dx":$ix,"dy":$iy,"coalesce":"${mover.key}"}""") {
+        runThen("edit.transform", params.toString()) {
             mover.busy = false
             pumpMove(id)
         }
@@ -399,10 +410,12 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         var drawing = tool == Tool.Paint && doc != null
                         var grip = CropGrip.None
-                        var moving: Long? = if (tool == Tool.Text && doc != null) textLayerAt(view.toDoc(down.position)) else null
+                        val moving: Long? = if (tool == Tool.Text && doc != null) textLayerAt(view.toDoc(down.position)) else null
                         if (moving != null) {
                             mover.key = "drag-${System.nanoTime()}"
                             mover.pending = Offset.Zero
+                            mover.rotation = 0f
+                            mover.scale = 1f
                         }
                         var moved = 0f
                         if (tool == Tool.Crop) {
@@ -431,8 +444,15 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         do {
                             val event = awaitPointerEvent()
                             val fingers = event.changes.count { it.pressed }
-                            if (fingers >= 2) {
-                                moving = null
+                            if (fingers >= 2 && moving != null) {
+                                // Zwei Finger auf einem Text: drehen, vergrößern, verschieben.
+                                mover.pending += event.calculatePan() / view.scale
+                                mover.rotation += event.calculateRotation()
+                                mover.scale *= event.calculateZoom()
+                                moved = slop + 1f
+                                pumpMove(moving)
+                                event.changes.forEach { it.consume() }
+                            } else if (fingers >= 2) {
                                 if (drawing) {
                                     drawing = false
                                     strokePts.clear()
@@ -581,7 +601,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                             run("image.crop", """{"x":$x,"y":$y,"width":$w,"height":$h}""")
                         }) { Text("Freistellen") }
                     }
-                    Tool.Text -> ToolBar("Leer tippen: neuer Text · Text tippen: ändern · ziehen: verschieben") {
+                    Tool.Text -> ToolBar("Leer tippen: neu · Text tippen: ändern · ziehen: verschieben · 2 Finger: drehen/Größe") {
                         TextButton(onClick = { tool = Tool.View }) { Text("Fertig") }
                     }
                     Tool.View -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -687,7 +707,7 @@ private fun commandGerman(id: String) = when (id) {
     "layer.layerMask.revealAll" -> "Maske hinzugefügt"
     "type.create" -> "Text erstellt"
     "type.edit" -> "Text geändert"
-    "layer.translate" -> "Verschoben"
+    "layer.translate", "edit.transform" -> "Verschoben"
     else -> if (id.startsWith("layer.newAdjustmentLayer.")) "Korrekturebene" else id
 }
 
