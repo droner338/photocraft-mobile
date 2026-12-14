@@ -296,7 +296,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             try {
                 val info = DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.command(id, params) })
                 adopt(info)
-                lastAction = "${commandGerman(id)} · ${info.renderMs} ms"
+                lastAction = commandGerman(id)
             } catch (t: Throwable) {
                 lastAction = "Fehler: ${germanError(t.message ?: t.toString())}"
             }
@@ -424,6 +424,20 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         )
     }
 
+    var saving by remember { mutableStateOf(false) }
+    fun quickSave() {
+        saving = true
+        scope.launch {
+            lastAction = try {
+                withContext(Dispatchers.Default) { quickSavePng(context, fileName) }
+                "Als PNG in Bilder/PhotoCraft gespeichert"
+            } catch (t: Throwable) {
+                "Fehler beim Speichern: ${t.message ?: t}"
+            }
+            saving = false
+        }
+    }
+
     val discard = remember { mutableStateOf(false) }
     fun close() {
         scope.launch {
@@ -452,7 +466,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             dismissButton = {
                 Row {
                     TextButton(onClick = { discard.value = false }) { Text("Abbrechen") }
-                    TextButton(onClick = { discard.value = false; showExport = true }) { Text("Speichern") }
+                    TextButton(onClick = { discard.value = false; quickSave() }) { Text("Speichern") }
                 }
             },
         )
@@ -507,7 +521,11 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             IconButton(onClick = { run("edit.undo", "{}") }, enabled = d.canUndo) { Icon(Icons.AutoMirrored.Outlined.Undo, "Rückgängig") }
             IconButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo) { Icon(Icons.AutoMirrored.Outlined.Redo, "Wiederholen") }
             IconButton(onClick = { showLayers = true }) { Icon(Icons.Outlined.Layers, "Ebenen") }
-            IconButton(onClick = { showExport = true }) { Icon(Icons.Outlined.FileDownload, "Speichern / Exportieren") }
+            IconButton(onClick = { showExport = true }) { Icon(Icons.Outlined.Share, "Teilen / andere Formate") }
+            IconButton(onClick = { quickSave() }, enabled = !saving) {
+                if (saving) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                else Icon(Icons.Outlined.FileDownload, "Als PNG speichern")
+            }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
                 // Canvas: Rust zeichnet über Vulkan direkt in diese Fläche.

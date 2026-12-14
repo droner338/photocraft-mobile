@@ -91,6 +91,11 @@ private fun saveToGallery(context: Context, file: File, format: ExportFormat) {
     }
 }
 
+/** Download-Knopf: aktuelles Bild ohne Rückfrage als PNG unter „Bilder/PhotoCraft“ speichern. Blockiert. */
+fun quickSavePng(context: Context, baseName: String) {
+    saveToGallery(context, exportToCache(context, baseName, ExportFormat.Png, 12), ExportFormat.Png)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExportSheet(baseName: String, onDismiss: () -> Unit, onResult: (String) -> Unit) {
@@ -104,10 +109,9 @@ fun ExportSheet(baseName: String, onDismiss: () -> Unit, onResult: (String) -> U
         busy = true
         scope.launch {
             try {
-                val t = System.currentTimeMillis()
                 val file = withContext(Dispatchers.Default) { exportToCache(context, baseName, format, quality.roundToInt()) }
                 block(file)
-                onResult("$action · ${file.length() / 1024} KB · ${System.currentTimeMillis() - t} ms")
+                onResult(action)
                 onDismiss()
             } catch (t: Throwable) {
                 onResult("Fehler beim Export: ${t.message ?: t}")
