@@ -185,6 +185,13 @@ private class CanvasView {
     }
 }
 
+/** Zustand beim Ziehen einer Ebene (nicht Compose-State: ändert sich pro Fingerbewegung). */
+private class Mover {
+    var pending = Offset.Zero
+    var busy = false
+    var key = ""
+}
+
 private enum class Tool { View, Crop, Paint, Text }
 
 /** Was ein Finger beim Freistellen greift. */
@@ -299,6 +306,46 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         }
     }
 
+    /** Oberste Textebene unter dem Bildpunkt [p], sonst null. Kurz blockierend. */
+    fun textLayerAt(p: Offset): Long? = runCatching {
+        val arr = JSONObject(NativeEngine.query("layer.pickAt", """{"x":${p.x.toInt()},"y":${p.y.toInt()},"list":true,"select":false}""")).optJSONArray("layers")
+            ?: return@runCatching null
+        val texts = doc?.layers?.filter { it.kind == "Type" }?.map { it.id }?.toSet() ?: emptySet()
+        (0 until arr.length()).map { arr.getJSONObject(it).getLong("layer") }.firstOrNull { it in texts }
+    }.getOrNull()
+
+    /** Öffnet den Bearbeiten-Dialog für die Textebene [id] (und wählt sie aus). */
+    fun editText(id: Long) {
+        scope.launch {
+            try {
+                if (doc?.active?.id != id) adopt(DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.command("layer.select", """{"layer":$id}""") }))
+                val d = doc ?: return@launch
+                val layer = d.layers.firstOrNull { it.id == id } ?: return@launch
+                val info = JSONObject(withContext(Dispatchers.Default) { NativeEngine.query("type.info", """{"layer":$id}""") })
+                val pt = findNumber(info, "size_pt") ?: 48f
+                textEdit = id to TextSpec(info.optString("text"), pt * d.resolution / 72f, lastText.color, findString(info, "font_family"), layer.opacity / 100f)
+            } catch (t: Throwable) {
+                lastAction = "Fehler: ${t.message ?: t}"
+            }
+        }
+    }
+
+    // Text ziehen: Verschiebungen sammeln und nacheinander senden; ein gemeinsamer coalesce-Schlüssel
+    // macht die ganze Bewegung zu einem Rückgängig-Schritt.
+    val mover = remember { Mover() }
+    fun pumpMove(id: Long) {
+        if (mover.busy) return
+        val ix = mover.pending.x.toInt()
+        val iy = mover.pending.y.toInt()
+        if (ix == 0 && iy == 0) return
+        mover.pending -= Offset(ix.toFloat(), iy.toFloat())
+        mover.busy = true
+        runThen("layer.translate", """{"layer":$id,"dx":$ix,"dy":$iy,"coalesce":"${mover.key}"}""") {
+            mover.busy = false
+            pumpMove(id)
+        }
+    }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) openChecked(uri)
     }
@@ -352,6 +399,12 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         var drawing = tool == Tool.Paint && doc != null
                         var grip = CropGrip.None
+                        var moving: Long? = if (tool == Tool.Text && doc != null) textLayerAt(view.toDoc(down.position)) else null
+                        if (moving != null) {
+                            mover.key = "drag-${System.nanoTime()}"
+                            mover.pending = Offset.Zero
+                        }
+                        var moved = 0f
                         if (tool == Tool.Crop) {
                             val tl = view.toScreen(crop.topLeft)
                             val br = view.toScreen(crop.bottomRight)
@@ -379,6 +432,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                             val event = awaitPointerEvent()
                             val fingers = event.changes.count { it.pressed }
                             if (fingers >= 2) {
+                                moving = null
                                 if (drawing) {
                                     drawing = false
                                     strokePts.clear()
@@ -389,7 +443,17 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                 view.transform(event.calculateCentroid(useCurrent = true), event.calculatePan(), event.calculateZoom())
                             } else if (fingers == 1) {
                                 val c = event.changes.first { it.pressed }
-                                if (drawing) {
+                                val mv = moving
+                                if (mv != null) {
+                                    val step = c.positionChange()
+                                    moved += step.getDistance()
+                                    // Erst ab der Berührungstoleranz verschieben, sonst bleibt es ein Tipp (= bearbeiten).
+                                    if (moved > slop) {
+                                        mover.pending += step / view.scale
+                                        pumpMove(mv)
+                                        c.consume()
+                                    }
+                                } else if (drawing) {
                                     c.historical.forEach { addPoint(it.position, pressure(c)) }
                                     addPoint(c.position, pressure(c))
                                     c.consume()
@@ -427,7 +491,11 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 .pointerInput(tool) {
                     when (tool) {
                         Tool.Paint -> {}
-                        Tool.Text -> detectTapGestures(onTap = { textAt = view.toDoc(it) })
+                        Tool.Text -> detectTapGestures(onTap = {
+                            val p = view.toDoc(it)
+                            val id = textLayerAt(p)
+                            if (id != null) editText(id) else textAt = p
+                        })
                         else -> detectTapGestures(onDoubleTap = { view.toggleZoom(it) })
                     }
                 },
@@ -513,24 +581,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                             run("image.crop", """{"x":$x,"y":$y,"width":$w,"height":$h}""")
                         }) { Text("Freistellen") }
                     }
-                    Tool.Text -> ToolBar("Ins Bild tippen: neuer Text") {
-                        val a = d.active
-                        if (a?.kind == "Type") {
-                            TextButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        val info = JSONObject(withContext(Dispatchers.Default) { NativeEngine.query("type.info", """{"layer":${a.id}}""") })
-                                        val pt = findNumber(info, "size_pt") ?: 48f
-                                        textEdit = a.id to TextSpec(
-                                            info.optString("text"), pt * d.resolution / 72f, lastText.color,
-                                            findString(info, "font_family"), a.opacity / 100f,
-                                        )
-                                    } catch (t: Throwable) {
-                                        lastAction = "Fehler: ${t.message ?: t}"
-                                    }
-                                }
-                            }) { Text("Bearbeiten") }
-                        }
+                    Tool.Text -> ToolBar("Leer tippen: neuer Text · Text tippen: ändern · ziehen: verschieben") {
                         TextButton(onClick = { tool = Tool.View }) { Text("Fertig") }
                     }
                     Tool.View -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -636,6 +687,7 @@ private fun commandGerman(id: String) = when (id) {
     "layer.layerMask.revealAll" -> "Maske hinzugefügt"
     "type.create" -> "Text erstellt"
     "type.edit" -> "Text geändert"
+    "layer.translate" -> "Verschoben"
     else -> if (id.startsWith("layer.newAdjustmentLayer.")) "Korrekturebene" else id
 }
 

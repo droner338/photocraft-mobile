@@ -234,6 +234,8 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
+        // GPU-Fehler protokollieren statt den Render-Thread zu beenden (Standard wäre panic).
+        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| log(&format!("GPU-Fehler: {e}"))));
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -490,6 +492,10 @@ impl Gpu {
                 let (pw, ph) = (lw, lh);
                 (lw, lh) = ((lw / 2).max(1), (lh / 2).max(1));
                 (rx0, ry0, rx1, ry1) = (rx0 / 2, ry0 / 2, rx1.div_ceil(2).min(lw), ry1.div_ceil(2).min(lh));
+                // Am Rand ungerader Stufen kann der Bereich leer werden; dann bleiben auch alle kleineren Stufen gleich.
+                if rx0 >= rx1 || ry0 >= ry1 {
+                    break;
+                }
                 let (prev, rest) = tile.levels.split_at_mut(mip);
                 downsample_region(&prev[mip - 1], pw, ph, &mut rest[0], lw, lh, (rx0, ry0, rx1, ry1));
             }

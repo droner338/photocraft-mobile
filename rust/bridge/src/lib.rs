@@ -4,6 +4,28 @@
 //! - `render`: GPU-Canvas über wgpu/Vulkan (nur Android)
 
 pub mod engine;
+
+/// Schreibt Panics (auch aus dem Render-Thread) ins Android-Log, Tag „PhotoCraft“.
+#[cfg(target_os = "android")]
+fn install_panic_log() {
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+    }
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("?").to_string();
+        let msg = format!("panic in {thread}: {info}");
+        if let Ok(c) = std::ffi::CString::new(msg.replace('\0', " ")) {
+            // SAFETY: beide Zeiger sind gültige, nullterminierte C-Strings für die Dauer des Aufrufs.
+            unsafe { __android_log_write(6, c"PhotoCraft".as_ptr(), c.as_ptr()) };
+        }
+        prev(info);
+    }));
+}
+
+#[cfg(not(target_os = "android"))]
+fn install_panic_log() {}
 #[cfg(target_os = "android")]
 mod render;
 
@@ -50,6 +72,7 @@ mod jni_api {
             cache_dir: PathBuf::from(string(&mut env, &cache)),
             memory_limit_mb: memory_limit_mb.max(0) as u32,
         };
+        crate::install_panic_log();
         engine::start(cfg);
     }
 
