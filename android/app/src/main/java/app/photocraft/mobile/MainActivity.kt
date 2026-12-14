@@ -88,6 +88,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         NativeEngine.init(filesDir.absolutePath, cacheDir.absolutePath, memoryLimitMb())
         if (savedInstanceState == null) incoming = intentUri(intent)
+        val ctx = applicationContext
+        Thread { runCatching { FontStore.loadAll(ctx) } }.start() // eigene Schriften für Textebenen
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(Modifier.fillMaxSize()) { EditorScreen(incoming) { incoming = null } }
@@ -215,8 +217,8 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     val strokePts = remember { ArrayList<FloatArray>() }
     var crop by remember { mutableStateOf(Rect.Zero) }
     var textAt by remember { mutableStateOf<Offset?>(null) }
-    var textEdit by remember { mutableStateOf<Triple<Long, String, Float>?>(null) }
-    var textColor by remember { mutableStateOf(Color.White) }
+    var textEdit by remember { mutableStateOf<Pair<Long, TextSpec>?>(null) }
+    var lastText by remember { mutableStateOf(TextSpec("", 0f, Color.White, null, 1f)) }
     var fileName by remember { mutableStateOf("bild") }
     var showExport by remember { mutableStateOf(false) }
     var bigFile by remember { mutableStateOf<Pair<Uri, Long>?>(null) }
@@ -518,8 +520,11 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                 scope.launch {
                                     try {
                                         val info = JSONObject(withContext(Dispatchers.Default) { NativeEngine.query("type.info", """{"layer":${a.id}}""") })
-                                        val pt = findSize(info) ?: 48f
-                                        textEdit = Triple(a.id, info.optString("text"), pt * d.resolution / 72f)
+                                        val pt = findNumber(info, "size_pt") ?: 48f
+                                        textEdit = a.id to TextSpec(
+                                            info.optString("text"), pt * d.resolution / 72f, lastText.color,
+                                            findString(info, "font_family"), a.opacity / 100f,
+                                        )
                                     } catch (t: Throwable) {
                                         lastAction = "Fehler: ${t.message ?: t}"
                                     }
@@ -549,20 +554,30 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             if (showAdjust) AdjustSheet(d, onDismiss = { showAdjust = false }, run = run)
             if (showExport) ExportSheet(fileName, onDismiss = { showExport = false }) { lastAction = it }
             val maxText = (max(d.width, d.height) / 2f).coerceAtLeast(64f)
+            fun runs(t: TextSpec): String {
+                val r = JSONObject().put("start", 0).put("end", t.text.length).put("size", (t.sizePx * 72f / d.resolution).toDouble()).put("color", t.color.hex())
+                t.font?.let { r.put("font", it) }
+                return r.toString()
+            }
             textAt?.let { at ->
-                TextDialog("Neuer Text", "", (d.height / 10f).coerceIn(12f, maxText), maxText, textColor, onDismiss = { textAt = null }) { text, px, color ->
+                TextDialog("Neuer Text", lastText.copy(text = "", sizePx = (d.height / 10f).coerceIn(12f, maxText)), maxText, onDismiss = { textAt = null }) { t ->
                     textAt = null
-                    textColor = color
-                    val pt = px * 72f / d.resolution
-                    run("type.create", """{"x":${f1(at.x)},"y":${f1(at.y)},"text":${JSONObject.quote(text)},"size":${f1(pt)},"color":"${color.hex()}"}""")
+                    lastText = t
+                    val p = JSONObject(runs(t)).apply { remove("start"); remove("end") }
+                        .put("x", at.x.toDouble()).put("y", at.y.toDouble()).put("text", t.text)
+                    runThen("type.create", p.toString()) {
+                        val id = doc?.active?.id
+                        if (id != null && t.opacity < 0.995f) run("layer.setProps", """{"layer":$id,"opacity":${t.opacity}}""")
+                    }
                 }
             }
-            textEdit?.let { (id, old, px) ->
-                TextDialog("Text bearbeiten", old, px.coerceIn(8f, maxText), maxText, textColor, onDismiss = { textEdit = null }) { text, newPx, color ->
+            textEdit?.let { (id, old) ->
+                TextDialog("Text bearbeiten", old.copy(sizePx = old.sizePx.coerceIn(8f, maxText)), maxText, onDismiss = { textEdit = null }) { t ->
                     textEdit = null
-                    textColor = color
-                    val pt = newPx * 72f / d.resolution
-                    run("type.edit", """{"layer":$id,"text":${JSONObject.quote(text)},"runs":[{"start":0,"end":${text.length},"size":${f1(pt)},"color":"${color.hex()}"}]}""")
+                    lastText = t
+                    runThen("type.edit", """{"layer":$id,"text":${JSONObject.quote(t.text)},"runs":[${runs(t)}]}""") {
+                        if (kotlin.math.abs(t.opacity - old.opacity) > 0.005f) run("layer.setProps", """{"layer":$id,"opacity":${t.opacity}}""")
+                    }
                 }
             }
         }
@@ -578,10 +593,17 @@ private fun germanError(msg: String) = when {
     else -> msg
 }
 
-/** Erste Schriftgröße (pt) aus `type.info`, wo auch immer sie dort steht. */
-private fun findSize(o: Any?): Float? = when (o) {
-    is JSONObject -> if (o.has("size") && o.opt("size") is Number) o.getDouble("size").toFloat() else o.keys().asSequence().firstNotNullOfOrNull { findSize(o.opt(it)) }
-    is JSONArray -> (0 until o.length()).firstNotNullOfOrNull { findSize(o.opt(it)) }
+/** Erster Zahlenwert unter [key] in `type.info` (z. B. `size_pt` des ersten Abschnitts). */
+private fun findNumber(o: Any?, key: String): Float? = when (o) {
+    is JSONObject -> if (o.opt(key) is Number) o.getDouble(key).toFloat() else o.keys().asSequence().firstNotNullOfOrNull { findNumber(o.opt(it), key) }
+    is JSONArray -> (0 until o.length()).firstNotNullOfOrNull { findNumber(o.opt(it), key) }
+    else -> null
+}
+
+/** Erster nicht leerer Text unter [key] in `type.info` (z. B. `font_family`). */
+private fun findString(o: Any?, key: String): String? = when (o) {
+    is JSONObject -> (o.opt(key) as? String)?.ifBlank { null } ?: o.keys().asSequence().firstNotNullOfOrNull { findString(o.opt(it), key) }
+    is JSONArray -> (0 until o.length()).firstNotNullOfOrNull { findString(o.opt(it), key) }
     else -> null
 }
 

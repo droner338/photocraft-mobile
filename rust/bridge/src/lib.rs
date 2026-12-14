@@ -178,6 +178,22 @@ mod jni_api {
         }
     }
 
+    /// Schriftdatei registrieren; Ergebnis: JSON-Liste der Familiennamen (leer = ungültig).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_registerFont(mut env: JNIEnv, _c: JClass, bytes: JByteArray) -> jstring {
+        let data = match env.convert_byte_array(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                throw(&mut env, &e.to_string());
+                return std::ptr::null_mut();
+            }
+        };
+        match std::panic::catch_unwind(move || engine::register_font(data)) {
+            Ok(families) => jstr(&mut env, &serde_json::to_string(&families).unwrap_or_else(|_| "[]".into())),
+            Err(_) => jstr(&mut env, "[]"),
+        }
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_blendModes(mut env: JNIEnv, _c: JClass) -> jstring {
         jstr(&mut env, &engine::blend_modes_json())

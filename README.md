@@ -22,7 +22,7 @@ Die SHA-256-Prüfsumme jeder APK steht in den Release-Notizen.
 - Bild: Freistellen, 90°/180° drehen, gerade richten, spiegeln, verkleinern
 - Korrekturebenen: Helligkeit/Kontrast, Farbton/Sättigung, Belichtung, Dynamik
 - Pinsel und Radierer mit S-Pen-Druck, Ebenenmasken
-- Textebenen
+- Textebenen mit eigenen Schriften (TTF/OTF laden) und Deckkraft
 - Rückgängig/Wiederholen
 - Export als JPG, PNG oder PSD; Teilen, in Galerie speichern
 - Automatische Sicherung, wenn Android die App im Hintergrund beendet

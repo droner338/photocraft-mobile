@@ -237,3 +237,10 @@ pub fn render_rect(doc: &photocraft_doc::Document, rect: photocraft_doc::Rect) -
     })?;
     Ok(Image { width: w, height: h, rgba })
 }
+
+/// Registriert eine Schriftdatei (TTF/OTF/TTC) für Textebenen und gibt ihre Familiennamen zurück.
+/// Leere Liste: keine gültige Schrift.
+pub fn register_font(bytes: Vec<u8>) -> Vec<String> {
+    let mut eng = photocraft_text::shared().lock().unwrap_or_else(|e| e.into_inner());
+    eng.register_font_data(bytes)
+}

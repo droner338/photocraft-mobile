@@ -1,5 +1,20 @@
 package app.photocraft.mobile
 
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -240,31 +255,86 @@ fun PaintPanel(brush: BrushState, doc: DocInfo, maxSize: Float, run: (String, St
 
 // ---------------------------------------------------------------- Text
 
+/** Ergebnis des Text-Dialogs. [font] null = Standardschrift. */
+data class TextSpec(val text: String, val sizePx: Float, val color: Color, val font: String?, val opacity: Float)
+
 /** Eingabe für neuen oder geänderten Text. Größe in Bildpixeln. */
 @Composable
 fun TextDialog(
     title: String,
-    initialText: String,
-    initialSize: Float,
+    initial: TextSpec,
     maxSize: Float,
-    initialColor: Color,
     onDismiss: () -> Unit,
-    onOk: (text: String, sizePx: Float, color: Color) -> Unit,
+    onOk: (TextSpec) -> Unit,
 ) {
-    var text by remember { mutableStateOf(initialText) }
-    var size by remember { mutableFloatStateOf(initialSize) }
-    var color by remember { mutableStateOf(initialColor) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var text by remember { mutableStateOf(initial.text) }
+    var size by remember { mutableFloatStateOf(initial.sizePx) }
+    var color by remember { mutableStateOf(initial.color) }
+    var font by remember { mutableStateOf(initial.font) }
+    var opacity by remember { mutableFloatStateOf(initial.opacity * 100f) }
+    var families by remember { mutableStateOf<List<FontChoice>>(emptyList()) }
+    var menu by remember { mutableStateOf(false) }
+    var note by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) { families = withContext(Dispatchers.Default) { FontStore.families(context) } }
+
+    val pickFont = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        note = "Lade Schrift …"
+        scope.launch {
+            note = try {
+                val name = withContext(Dispatchers.IO) {
+                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: "schrift.ttf"
+                }
+                val names = withContext(Dispatchers.IO) { FontStore.import(context, uri, name) }
+                families = withContext(Dispatchers.Default) { FontStore.families(context) }
+                font = names.first()
+                "„${names.first()}“ geladen"
+            } catch (t: Throwable) {
+                "Fehler: ${t.message ?: t}"
+            }
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("Text") }, modifier = Modifier.fillMaxWidth())
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val tf = families.firstOrNull { it.name == font }?.typeface
+                OutlinedTextField(
+                    value = text, onValueChange = { text = it }, label = { Text("Text") }, modifier = Modifier.fillMaxWidth(),
+                    textStyle = LocalTextStyle.current.copy(fontFamily = tf?.let { FontFamily(it) }),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Schrift", Modifier.width(104.dp), style = MaterialTheme.typography.bodyMedium)
+                    Box(Modifier.weight(1f)) {
+                        OutlinedButton(onClick = { menu = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text(font ?: "Standard", maxLines = 1, fontFamily = tf?.let { FontFamily(it) })
+                        }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, modifier = Modifier.heightIn(max = 360.dp)) {
+                            DropdownMenuItem(text = { Text("+ Schrift laden (TTF/OTF) …") }, onClick = {
+                                menu = false
+                                pickFont.launch(arrayOf("font/*", "application/x-font-ttf", "application/x-font-otf", "application/font-sfnt", "application/vnd.ms-opentype", "application/octet-stream", "*/*"))
+                            })
+                            DropdownMenuItem(text = { Text("Standard") }, onClick = { menu = false; font = null })
+                            families.forEach { f ->
+                                DropdownMenuItem(
+                                    text = { Text(if (f.custom) "★ ${f.name}" else f.name, fontFamily = f.typeface?.let { FontFamily(it) }) },
+                                    onClick = { menu = false; font = f.name },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (note.isNotEmpty()) Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 LabeledSlider("Größe", size, 8f..maxSize, { "${it.roundToInt()} px" }, onChange = { size = it }) { size = it }
+                LabeledSlider("Deckkraft", opacity, 1f..100f, { "${it.roundToInt()} %" }, onChange = { opacity = it }) { opacity = it }
                 ColorRow(color) { color = it }
             }
         },
-        confirmButton = { TextButton(onClick = { onOk(text, size, color) }, enabled = text.isNotBlank()) { Text("OK") } },
+        confirmButton = { TextButton(onClick = { onOk(TextSpec(text, size, color, font, opacity / 100f)) }, enabled = text.isNotBlank()) { Text("OK") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
     )
 }

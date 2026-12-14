@@ -35,6 +35,9 @@ object NativeEngine {
     /** Abfrage ohne Neuzeichnen (z. B. `type.info`), Ergebnis als JSON. Blockiert. */
     external fun query(id: String, paramsJson: String): String
 
+    /** Schriftdatei registrieren; JSON-Liste der Familiennamen (leer = ungültig). */
+    external fun registerFont(bytes: ByteArray): String
+
     /** Füllmethoden als JSON: [[key, englischer Name], …]. */
     external fun blendModes(): String
 }
