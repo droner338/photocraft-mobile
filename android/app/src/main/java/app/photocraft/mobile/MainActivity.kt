@@ -12,7 +12,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -35,7 +37,26 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Redo
+import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -86,13 +107,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
+        )
+        window.isNavigationBarContrastEnforced = false
         NativeEngine.init(filesDir.absolutePath, cacheDir.absolutePath, memoryLimitMb())
         if (savedInstanceState == null) incoming = intentUri(intent)
         val ctx = applicationContext
         Thread { runCatching { FontStore.loadAll(ctx) } }.start() // eigene Schriften für Textebenen
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = PhotoCraftColors) {
                 Surface(Modifier.fillMaxSize()) { EditorScreen(incoming) { incoming = null } }
             }
         }
@@ -195,7 +220,29 @@ private class Mover {
     var scale = 1f
 }
 
-private enum class Tool { View, Crop, Paint, Text }
+private enum class Tool { View, Crop, Paint, Text, Move }
+
+/** Hintergrund um das Bild (wie die Löschfarbe im Renderer). */
+private val CANVAS_BG = Color(0xFFF4F2F4)
+
+/** Reiter unten im Editor. */
+private enum class Tab(val label: String) { Filter("FILTER"), Text("TEXT"), Insert("EINFÜGEN"), Image("BILD") }
+
+/** Helles Farbschema mit Rosa als Akzent. */
+private val PhotoCraftColors = lightColorScheme(
+    primary = Color(0xFFD9508A),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFFFB3D1),
+    onPrimaryContainer = Color(0xFF2B1020),
+    secondaryContainer = Color(0xFFFFD9E7),
+    onSecondaryContainer = Color(0xFF3A1428),
+    background = Color.White,
+    surface = Color.White,
+    surfaceContainerLow = Color(0xFFFAF7F8),
+    surfaceContainer = Color(0xFFF5F1F3),
+    surfaceContainerHigh = Color(0xFFF0EBEE),
+    surfaceVariant = Color(0xFFEFEAEC),
+)
 
 /** Was ein Finger beim Freistellen greift. */
 private enum class CropGrip { None, Move, TL, TR, BL, BR }
@@ -218,9 +265,10 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     var doc by remember { mutableStateOf<DocInfo?>(null) }
     var showLayers by remember { mutableStateOf(false) }
     var showImage by remember { mutableStateOf(false) }
-    var showAdjust by remember { mutableStateOf(false) }
-    var lastAction by remember { mutableStateOf("") }
+        var lastAction by remember { mutableStateOf("") }
     var tool by remember { mutableStateOf(Tool.View) }
+    var tab by remember { mutableStateOf(Tab.Filter) }
+    var filterItem by remember { mutableStateOf<FilterItem?>(null) }
     val brush = remember { BrushState() }
     // Laufender Strich: Bildschirmpunkte für die Vorschau, Bildpunkte mit Druck für die Engine.
     val preview = remember { mutableStateListOf<Offset>() }
@@ -276,6 +324,8 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 doc = DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.state() })
                 lastAction = ""
                 tool = Tool.View
+                tab = Tab.Filter
+                filterItem = null
                 fileName = name.substringBeforeLast('.').ifBlank { "bild" }
                 currentFileName = name
                 brush.size = (max(r[0], r[1]) / 80f).coerceIn(4f, 200f)
@@ -309,13 +359,15 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         }
     }
 
-    /** Oberste Textebene unter dem Bildpunkt [p], sonst null. Kurz blockierend. */
-    fun textLayerAt(p: Offset): Long? = runCatching {
+    /** Oberste Text- (bzw. bei [textOnly] = false: beliebige, außer der untersten) Ebene unter dem Bildpunkt [p]. Kurz blockierend. */
+    fun layerAt(p: Offset, textOnly: Boolean): Long? = runCatching {
         val arr = JSONObject(NativeEngine.query("layer.pickAt", """{"x":${p.x.toInt()},"y":${p.y.toInt()},"list":true,"select":false}""")).optJSONArray("layers")
             ?: return@runCatching null
-        val texts = doc?.layers?.filter { it.kind == "Type" }?.map { it.id }?.toSet() ?: emptySet()
-        (0 until arr.length()).map { arr.getJSONObject(it).getLong("layer") }.firstOrNull { it in texts }
+        val layers = doc?.layers ?: return@runCatching null
+        val ok = (if (textOnly) layers.filter { it.kind == "Type" } else layers.dropLast(1).filter { it.adjust == null && it.visible }).map { it.id }.toSet()
+        (0 until arr.length()).map { arr.getJSONObject(it).getLong("layer") }.firstOrNull { it in ok }
     }.getOrNull()
+    fun textLayerAt(p: Offset) = layerAt(p, true)
 
     /** Öffnet den Bearbeiten-Dialog für die Textebene [id] (und wählt sie aus). */
     fun editText(id: Long) {
@@ -372,289 +424,430 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         )
     }
 
-    Box(Modifier.fillMaxSize()) {
-        // Canvas: Rust zeichnet über Vulkan direkt in diese Fläche.
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(h: SurfaceHolder) {
-                            NativeEngine.surfaceCreated(h.surface, width, height)
-                            view.push()
-                        }
-
-                        override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, hh: Int) {
-                            NativeEngine.surfaceChanged(w, hh)
-                            view.push()
-                        }
-
-                        override fun surfaceDestroyed(h: SurfaceHolder) = NativeEngine.surfaceDestroyed()
-                    })
+    val discard = remember { mutableStateOf(false) }
+    fun close() {
+        scope.launch {
+            withContext(Dispatchers.Default) { runCatching { NativeEngine.command("file.close", """{"saving":"no"}""") } }
+            doc = null
+            state = LoadState.Idle
+            tool = Tool.View
+            view.imageW = 0f
+            view.imageH = 0f
+        }
+    }
+    BackHandler(enabled = doc != null) {
+        when {
+            tool != Tool.View && tool != Tool.Text && tool != Tool.Move -> tool = Tool.View
+            filterItem != null -> filterItem = null
+            doc?.canUndo == true -> discard.value = true
+            else -> close()
+        }
+    }
+    if (discard.value) {
+        AlertDialog(
+            onDismissRequest = { discard.value = false },
+            title = { Text("Zurück zur Galerie?") },
+            text = { Text("Nicht gespeicherte Änderungen gehen verloren.") },
+            confirmButton = { TextButton(onClick = { discard.value = false; close() }) { Text("Verwerfen") } },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { discard.value = false }) { Text("Abbrechen") }
+                    TextButton(onClick = { discard.value = false; showExport = true }) { Text("Speichern") }
                 }
             },
         )
-        // Gesten auf einer durchsichtigen Ebene darüber (die SurfaceView würde Touch sonst selbst verbrauchen).
-        Box(
-            Modifier
-                .fillMaxSize()
-                .onSizeChanged {
-                    view.viewW = it.width.toFloat()
-                    view.viewH = it.height.toFloat()
+    }
+
+    // Bild oder Logo als eigene Ebene einfügen (Smart-Objekt: bleibt beim Skalieren scharf).
+    val placePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    val dir = File(context.cacheDir, "place").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
+                    val name = displayName(context, uri).replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "bild.png" }
+                    File(dir, name).also { f -> context.contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } } }
                 }
-                .pointerInput(tool) {
-                    // Zwei Finger: immer zoomen und verschieben. Ein Finger: je nach Werkzeug malen,
-                    // Freistellrahmen ziehen oder (nach der Berührungstoleranz) verschieben.
-                    val slop = viewConfiguration.touchSlop
-                    val grab = 40.dp.toPx()
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        var drawing = tool == Tool.Paint && doc != null
-                        var grip = CropGrip.None
-                        val moving: Long? = if (tool == Tool.Text && doc != null) textLayerAt(view.toDoc(down.position)) else null
-                        if (moving != null) {
-                            mover.key = "drag-${System.nanoTime()}"
-                            mover.pending = Offset.Zero
-                            mover.rotation = 0f
-                            mover.scale = 1f
-                        }
-                        var moved = 0f
-                        if (tool == Tool.Crop) {
-                            val tl = view.toScreen(crop.topLeft)
-                            val br = view.toScreen(crop.bottomRight)
-                            val p = down.position
-                            fun near(x: Float, y: Float) = (p - Offset(x, y)).getDistance() < grab
-                            grip = when {
-                                near(tl.x, tl.y) -> CropGrip.TL
-                                near(br.x, tl.y) -> CropGrip.TR
-                                near(tl.x, br.y) -> CropGrip.BL
-                                near(br.x, br.y) -> CropGrip.BR
-                                p.x in tl.x..br.x && p.y in tl.y..br.y -> CropGrip.Move
-                                else -> CropGrip.None
-                            }
-                        }
-                        fun pressure(c: PointerInputChange) = if (c.type == PointerType.Stylus) c.pressure.coerceIn(0.05f, 1f) else 1f
-                        fun addPoint(screen: Offset, pr: Float) {
-                            val d = view.toDoc(screen)
-                            strokePts.add(floatArrayOf(d.x, d.y, pr))
-                            preview.add(screen)
-                        }
-                        if (drawing) addPoint(down.position, pressure(down))
-                        var dragged = 0f
-                        var panning = false
-                        do {
-                            val event = awaitPointerEvent()
-                            val fingers = event.changes.count { it.pressed }
-                            if (fingers >= 2 && moving != null) {
-                                // Zwei Finger auf einem Text: drehen, vergrößern, verschieben.
-                                mover.pending += event.calculatePan() / view.scale
-                                mover.rotation += event.calculateRotation()
-                                mover.scale *= event.calculateZoom()
-                                moved = slop + 1f
-                                pumpMove(moving)
-                                event.changes.forEach { it.consume() }
-                            } else if (fingers >= 2) {
-                                if (drawing) {
-                                    drawing = false
-                                    strokePts.clear()
-                                    preview.clear()
+                runThen("file.placeEmbedded", JSONObject().put("path", file.absolutePath).put("smartObject", true).put("scale", 60).toString()) { tool = Tool.Move }
+            } catch (t: Throwable) {
+                lastAction = "Fehler: ${t.message ?: t}"
+            }
+        }
+    }
+
+    LaunchedEffect(lastAction) {
+        if (lastAction.isNotEmpty()) {
+            kotlinx.coroutines.delay(if (lastAction.startsWith("Fehler")) 6000 else 2500)
+            lastAction = ""
+        }
+    }
+
+    val d = doc
+    if (d == null) {
+        Box(Modifier.fillMaxSize()) {
+            GalleryScreen(
+                canRestore = autosave != null && autosave.exists(),
+                onOpen = { openChecked(it) },
+                onPickFile = { picker.launch(arrayOf("image/*", "application/octet-stream", "*/*")) },
+                onRestore = { restore() },
+                message = (state as? LoadState.Failed)?.let { "Fehler: ${it.message}" },
+            )
+            if (state == LoadState.Loading) {
+                Box(Modifier.fillMaxSize().background(Color(0x88FFFFFF)), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            }
+        }
+        return
+    }
+
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
+        // Kopfleiste: zurück · rückgängig · wiederholen · Ebenen · herunterladen
+        Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { if (d.canUndo) discard.value = true else close() }) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Zurück zur Galerie") }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = { run("edit.undo", "{}") }, enabled = d.canUndo) { Icon(Icons.AutoMirrored.Outlined.Undo, "Rückgängig") }
+            IconButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo) { Icon(Icons.AutoMirrored.Outlined.Redo, "Wiederholen") }
+            IconButton(onClick = { showLayers = true }) { Icon(Icons.Outlined.Layers, "Ebenen") }
+            IconButton(onClick = { showExport = true }) { Icon(Icons.Outlined.FileDownload, "Speichern / Exportieren") }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+                // Canvas: Rust zeichnet über Vulkan direkt in diese Fläche.
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        SurfaceView(ctx).apply {
+                            holder.addCallback(object : SurfaceHolder.Callback {
+                                override fun surfaceCreated(h: SurfaceHolder) {
+                                    NativeEngine.surfaceCreated(h.surface, width, height)
+                                    view.push()
                                 }
-                                grip = CropGrip.None
-                                panning = true
-                                view.transform(event.calculateCentroid(useCurrent = true), event.calculatePan(), event.calculateZoom())
-                            } else if (fingers == 1) {
-                                val c = event.changes.first { it.pressed }
-                                val mv = moving
-                                if (mv != null) {
-                                    val step = c.positionChange()
-                                    moved += step.getDistance()
-                                    // Erst ab der Berührungstoleranz verschieben, sonst bleibt es ein Tipp (= bearbeiten).
-                                    if (moved > slop) {
-                                        mover.pending += step / view.scale
-                                        pumpMove(mv)
-                                        c.consume()
+
+                                override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, hh: Int) {
+                                    NativeEngine.surfaceChanged(w, hh)
+                                    view.push()
+                                }
+
+                                override fun surfaceDestroyed(h: SurfaceHolder) = NativeEngine.surfaceDestroyed()
+                            })
+                        }
+                    },
+                )
+                // Gesten auf einer durchsichtigen Ebene darüber (die SurfaceView würde Touch sonst selbst verbrauchen).
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .onSizeChanged {
+                            // Eingepasst bleibt eingepasst, wenn sich die Fläche ändert (Leisten unten, Drehen).
+                            val wasFit = view.viewW <= 1f || kotlin.math.abs(view.scale - view.fitScale) < 1e-4f
+                            view.viewW = it.width.toFloat()
+                            view.viewH = it.height.toFloat()
+                            if (wasFit && view.imageW > 0f) view.fit()
+                        }
+                        .pointerInput(tool) {
+                            // Zwei Finger: immer zoomen und verschieben. Ein Finger: je nach Werkzeug malen,
+                            // Freistellrahmen ziehen oder (nach der Berührungstoleranz) verschieben.
+                            val slop = viewConfiguration.touchSlop
+                            val grab = 40.dp.toPx()
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                var drawing = tool == Tool.Paint && doc != null
+                                var grip = CropGrip.None
+                                val moving: Long? = when {
+                                    doc == null -> null
+                                    tool == Tool.Text -> textLayerAt(view.toDoc(down.position))
+                                    tool == Tool.Move -> layerAt(view.toDoc(down.position), false)
+                                    else -> null
+                                }
+                                if (moving != null) {
+                                    mover.key = "drag-${System.nanoTime()}"
+                                    mover.pending = Offset.Zero
+                                    mover.rotation = 0f
+                                    mover.scale = 1f
+                                }
+                                var moved = 0f
+                                if (tool == Tool.Crop) {
+                                    val tl = view.toScreen(crop.topLeft)
+                                    val br = view.toScreen(crop.bottomRight)
+                                    val p = down.position
+                                    fun near(x: Float, y: Float) = (p - Offset(x, y)).getDistance() < grab
+                                    grip = when {
+                                        near(tl.x, tl.y) -> CropGrip.TL
+                                        near(br.x, tl.y) -> CropGrip.TR
+                                        near(tl.x, br.y) -> CropGrip.BL
+                                        near(br.x, br.y) -> CropGrip.BR
+                                        p.x in tl.x..br.x && p.y in tl.y..br.y -> CropGrip.Move
+                                        else -> CropGrip.None
                                     }
-                                } else if (drawing) {
-                                    c.historical.forEach { addPoint(it.position, pressure(c)) }
-                                    addPoint(c.position, pressure(c))
-                                    c.consume()
-                                } else if (grip != CropGrip.None) {
-                                    val d = c.positionChange() / view.scale
-                                    val minSide = 16f
-                                    val r = crop
-                                    crop = when (grip) {
-                                        CropGrip.Move -> {
-                                            val dx = d.x.coerceIn(-r.left, view.imageW - r.right)
-                                            val dy = d.y.coerceIn(-r.top, view.imageH - r.bottom)
-                                            r.translate(dx, dy)
+                                }
+                                fun pressure(c: PointerInputChange) = if (c.type == PointerType.Stylus) c.pressure.coerceIn(0.05f, 1f) else 1f
+                                fun addPoint(screen: Offset, pr: Float) {
+                                    val d = view.toDoc(screen)
+                                    strokePts.add(floatArrayOf(d.x, d.y, pr))
+                                    preview.add(screen)
+                                }
+                                if (drawing) addPoint(down.position, pressure(down))
+                                var dragged = 0f
+                                var panning = false
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val fingers = event.changes.count { it.pressed }
+                                    if (fingers >= 2 && moving != null) {
+                                        // Zwei Finger auf einem Text: drehen, vergrößern, verschieben.
+                                        mover.pending += event.calculatePan() / view.scale
+                                        mover.rotation += event.calculateRotation()
+                                        mover.scale *= event.calculateZoom()
+                                        moved = slop + 1f
+                                        pumpMove(moving)
+                                        event.changes.forEach { it.consume() }
+                                    } else if (fingers >= 2) {
+                                        if (drawing) {
+                                            drawing = false
+                                            strokePts.clear()
+                                            preview.clear()
                                         }
-                                        CropGrip.TL -> Rect((r.left + d.x).coerceIn(0f, r.right - minSide), (r.top + d.y).coerceIn(0f, r.bottom - minSide), r.right, r.bottom)
-                                        CropGrip.TR -> Rect(r.left, (r.top + d.y).coerceIn(0f, r.bottom - minSide), (r.right + d.x).coerceIn(r.left + minSide, view.imageW), r.bottom)
-                                        CropGrip.BL -> Rect((r.left + d.x).coerceIn(0f, r.right - minSide), r.top, r.right, (r.bottom + d.y).coerceIn(r.top + minSide, view.imageH))
-                                        CropGrip.BR -> Rect(r.left, r.top, (r.right + d.x).coerceIn(r.left + minSide, view.imageW), (r.bottom + d.y).coerceIn(r.top + minSide, view.imageH))
-                                        CropGrip.None -> r
+                                        grip = CropGrip.None
+                                        panning = true
+                                        view.transform(event.calculateCentroid(useCurrent = true), event.calculatePan(), event.calculateZoom())
+                                    } else if (fingers == 1) {
+                                        val c = event.changes.first { it.pressed }
+                                        val mv = moving
+                                        if (mv != null) {
+                                            val step = c.positionChange()
+                                            moved += step.getDistance()
+                                            // Erst ab der Berührungstoleranz verschieben, sonst bleibt es ein Tipp (= bearbeiten).
+                                            if (moved > slop) {
+                                                mover.pending += step / view.scale
+                                                pumpMove(mv)
+                                                c.consume()
+                                            }
+                                        } else if (drawing) {
+                                            c.historical.forEach { addPoint(it.position, pressure(c)) }
+                                            addPoint(c.position, pressure(c))
+                                            c.consume()
+                                        } else if (grip != CropGrip.None) {
+                                            val d = c.positionChange() / view.scale
+                                            val minSide = 16f
+                                            val r = crop
+                                            crop = when (grip) {
+                                                CropGrip.Move -> {
+                                                    val dx = d.x.coerceIn(-r.left, view.imageW - r.right)
+                                                    val dy = d.y.coerceIn(-r.top, view.imageH - r.bottom)
+                                                    r.translate(dx, dy)
+                                                }
+                                                CropGrip.TL -> Rect((r.left + d.x).coerceIn(0f, r.right - minSide), (r.top + d.y).coerceIn(0f, r.bottom - minSide), r.right, r.bottom)
+                                                CropGrip.TR -> Rect(r.left, (r.top + d.y).coerceIn(0f, r.bottom - minSide), (r.right + d.x).coerceIn(r.left + minSide, view.imageW), r.bottom)
+                                                CropGrip.BL -> Rect((r.left + d.x).coerceIn(0f, r.right - minSide), r.top, r.right, (r.bottom + d.y).coerceIn(r.top + minSide, view.imageH))
+                                                CropGrip.BR -> Rect(r.left, r.top, (r.right + d.x).coerceIn(r.left + minSide, view.imageW), (r.bottom + d.y).coerceIn(r.top + minSide, view.imageH))
+                                                CropGrip.None -> r
+                                            }
+                                            c.consume()
+                                        } else {
+                                            val pan = event.calculatePan()
+                                            if (!panning) {
+                                                dragged += pan.getDistance()
+                                                panning = dragged > slop
+                                            }
+                                            if (panning) view.transform(Offset.Zero, pan, 1f)
+                                        }
                                     }
-                                    c.consume()
-                                } else {
-                                    val pan = event.calculatePan()
-                                    if (!panning) {
-                                        dragged += pan.getDistance()
-                                        panning = dragged > slop
-                                    }
-                                    if (panning) view.transform(Offset.Zero, pan, 1f)
-                                }
+                                    if (panning) event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                } while (event.changes.any { it.pressed })
+                                if (drawing) sendStroke()
                             }
-                            if (panning) event.changes.forEach { if (it.positionChanged()) it.consume() }
-                        } while (event.changes.any { it.pressed })
-                        if (drawing) sendStroke()
-                    }
-                }
-                .pointerInput(tool) {
-                    when (tool) {
-                        Tool.Paint -> {}
-                        Tool.Text -> detectTapGestures(onTap = {
-                            val p = view.toDoc(it)
-                            val id = textLayerAt(p)
-                            if (id != null) editText(id) else textAt = p
-                        })
-                        else -> detectTapGestures(onDoubleTap = { view.toggleZoom(it) })
-                    }
-                },
-        )
-        // Vorschau des laufenden Strichs und Freistellrahmen.
-        Canvas(Modifier.fillMaxSize()) {
-            view.tick
+                        }
+                        .pointerInput(tool) {
+                            when (tool) {
+                                Tool.Paint -> {}
+                                Tool.Text -> detectTapGestures(onTap = {
+                                    val p = view.toDoc(it)
+                                    val id = textLayerAt(p)
+                                    if (id != null) editText(id) else textAt = p
+                                })
+                                else -> detectTapGestures(onDoubleTap = { view.toggleZoom(it) })
+                            }
+                        },
+                )
+                // Vorschau des laufenden Strichs und Freistellrahmen.
+                Canvas(Modifier.fillMaxSize()) {
+                    view.tick
+                    // Alles außerhalb der Bildfläche abdecken (verschobene Ebenen ragen sonst sichtbar hinaus).
+            if (view.imageW > 0f) {
+                val tl = view.toScreen(Offset.Zero)
+                val br = view.toScreen(Offset(view.imageW, view.imageH))
+                val bg = CANVAS_BG
+                drawRect(bg, Offset.Zero, Size(size.width, tl.y.coerceAtLeast(0f)))
+                drawRect(bg, Offset(0f, br.y), Size(size.width, (size.height - br.y).coerceAtLeast(0f)))
+                drawRect(bg, Offset(0f, tl.y), Size(tl.x.coerceAtLeast(0f), br.y - tl.y))
+                drawRect(bg, Offset(br.x, tl.y), Size((size.width - br.x).coerceAtLeast(0f), br.y - tl.y))
+            }
             if (preview.size > 0) {
-                val col = when {
-                    brush.target == PaintTarget.Mask -> if (brush.eraser) Color.White else Color.Black
-                    brush.eraser -> Color(0xFF9E9E9E)
-                    else -> brush.color
-                }.copy(alpha = 0.6f * brush.opacity + 0.2f)
-                val path = Path().apply {
-                    moveTo(preview[0].x, preview[0].y)
-                    for (i in 1 until preview.size) lineTo(preview[i].x, preview[i].y)
-                    if (preview.size == 1) lineTo(preview[0].x + 0.1f, preview[0].y)
+                        val col = when {
+                            brush.target == PaintTarget.Mask -> if (brush.eraser) Color.White else Color.Black
+                            brush.eraser -> Color(0xFF9E9E9E)
+                            else -> brush.color
+                        }.copy(alpha = 0.6f * brush.opacity + 0.2f)
+                        val path = Path().apply {
+                            moveTo(preview[0].x, preview[0].y)
+                            for (i in 1 until preview.size) lineTo(preview[i].x, preview[i].y)
+                            if (preview.size == 1) lineTo(preview[0].x + 0.1f, preview[0].y)
+                        }
+                        drawPath(path, col, style = Stroke(width = brush.size * view.scale, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    }
+                    if (tool == Tool.Crop) {
+                        val tl = view.toScreen(crop.topLeft)
+                        val br = view.toScreen(crop.bottomRight)
+                        val shade = Color(0xAA000000)
+                        drawRect(shade, Offset.Zero, Size(size.width, tl.y))
+                        drawRect(shade, Offset(0f, br.y), Size(size.width, size.height - br.y))
+                        drawRect(shade, Offset(0f, tl.y), Size(tl.x, br.y - tl.y))
+                        drawRect(shade, Offset(br.x, tl.y), Size(size.width - br.x, br.y - tl.y))
+                        drawRect(Color.White, tl, Size(br.x - tl.x, br.y - tl.y), style = Stroke(2.dp.toPx()))
+                        for (i in 1..2) {
+                            val x = tl.x + (br.x - tl.x) * i / 3f
+                            val y = tl.y + (br.y - tl.y) * i / 3f
+                            drawLine(Color(0x66FFFFFF), Offset(x, tl.y), Offset(x, br.y))
+                            drawLine(Color(0x66FFFFFF), Offset(tl.x, y), Offset(br.x, y))
+                        }
+                        listOf(tl, Offset(br.x, tl.y), Offset(tl.x, br.y), br).forEach { drawCircle(Color.White, 9.dp.toPx(), it) }
+                    }
                 }
-                drawPath(path, col, style = Stroke(width = brush.size * view.scale, cap = StrokeCap.Round, join = StrokeJoin.Round))
-            }
-            if (tool == Tool.Crop) {
-                val tl = view.toScreen(crop.topLeft)
-                val br = view.toScreen(crop.bottomRight)
-                val shade = Color(0xAA000000)
-                drawRect(shade, Offset.Zero, Size(size.width, tl.y))
-                drawRect(shade, Offset(0f, br.y), Size(size.width, size.height - br.y))
-                drawRect(shade, Offset(0f, tl.y), Size(tl.x, br.y - tl.y))
-                drawRect(shade, Offset(br.x, tl.y), Size(size.width - br.x, br.y - tl.y))
-                drawRect(Color.White, tl, Size(br.x - tl.x, br.y - tl.y), style = Stroke(2.dp.toPx()))
-                for (i in 1..2) {
-                    val x = tl.x + (br.x - tl.x) * i / 3f
-                    val y = tl.y + (br.y - tl.y) * i / 3f
-                    drawLine(Color(0x66FFFFFF), Offset(x, tl.y), Offset(x, br.y))
-                    drawLine(Color(0x66FFFFFF), Offset(tl.x, y), Offset(br.x, y))
-                }
-                listOf(tl, Offset(br.x, tl.y), Offset(tl.x, br.y), br).forEach { drawCircle(Color.White, 9.dp.toPx(), it) }
+
+            if (lastAction.isNotEmpty()) {
+                Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint(lastAction) }
             }
         }
 
-        Column(
-            Modifier.fillMaxWidth().safeDrawingPadding().padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            if (tool == Tool.View) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { picker.launch(arrayOf("image/*", "application/octet-stream", "*/*")) }, Modifier.weight(1f)) {
-                        Text("Öffnen")
-                    }
-                    if (doc != null) Button(onClick = { showExport = true }, Modifier.weight(1f)) { Text("Exportieren") }
+        // Untere Leiste: Bedienfeld des Werkzeugs oder Werkzeugreihe, darunter die Reiter.
+        Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            val fi = filterItem
+            when {
+                tool == Tool.Paint -> PaintPanel(brush, d, maxSize = (max(d.width, d.height) / 4f).coerceIn(50f, 1000f), run = run) { tool = Tool.View }
+                tool == Tool.Crop -> ToolBar("Ecken ziehen · innen verschieben") {
+                    TextButton(onClick = { tool = Tool.View }) { Text("Abbrechen") }
+                    TextButton(onClick = {
+                        val r = crop
+                        val x = r.left.roundToInt()
+                        val y = r.top.roundToInt()
+                        val w = (r.right.roundToInt() - x).coerceAtLeast(1)
+                        val h = (r.bottom.roundToInt() - y).coerceAtLeast(1)
+                        tool = Tool.View
+                        run("image.crop", """{"x":$x,"y":$y,"width":$w,"height":$h}""")
+                    }) { Text("Freistellen") }
                 }
-            }
-            if (state == LoadState.Idle && autosave != null) {
-                OutlinedButton(onClick = { restore() }, Modifier.fillMaxWidth()) {
-                    Text("Letzte Bearbeitung wiederherstellen")
-                }
-            }
-            when (val s = state) {
-                LoadState.Idle -> Hint("Bild oder PSD öffnen · Ein Finger: verschieben · Zwei Finger: zoomen · Doppeltipp: einpassen")
-                LoadState.Loading -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                is LoadState.Done -> if (tool == Tool.View) Hint((doc?.let { "${it.width}×${it.height} px · " } ?: "") + s.info)
-                is LoadState.Failed -> Hint("Fehler: ${s.message}", MaterialTheme.colorScheme.error)
-            }
-            if (lastAction.isNotEmpty()) Hint(lastAction)
-        }
-
-        // Untere Leiste: Werkzeug-Bedienfeld, Werkzeuge, Rückgängig/Wiederholen/Ebenen.
-        doc?.let { d ->
-            Column(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().safeDrawingPadding().padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                when (tool) {
-                    Tool.Paint -> PaintPanel(brush, d, maxSize = (max(d.width, d.height) / 4f).coerceIn(50f, 1000f), run = run) { tool = Tool.View }
-                    Tool.Crop -> ToolBar("Ecken ziehen · innen verschieben") {
-                        TextButton(onClick = { tool = Tool.View }) { Text("Abbrechen") }
-                        Button(onClick = {
-                            val r = crop
-                            val x = r.left.roundToInt()
-                            val y = r.top.roundToInt()
-                            val w = (r.right.roundToInt() - x).coerceAtLeast(1)
-                            val h = (r.bottom.roundToInt() - y).coerceAtLeast(1)
-                            tool = Tool.View
-                            run("image.crop", """{"x":$x,"y":$y,"width":$w,"height":$h}""")
-                        }) { Text("Freistellen") }
+                tab == Tab.Filter && fi != null -> FilterPanel(fi, d, run, onAdjust = { item, layer, key, value ->
+                    if (layer != null) run("layer.setAdjustment", """{"layer":$layer,"$key":$value}""")
+                    else runThen("layer.newAdjustmentLayer.${item.kind}", """{"name":"${item.german}"}""") {
+                        doc?.active?.id?.let { run("layer.setAdjustment", """{"layer":$it,"$key":$value}""") }
                     }
-                    Tool.Text -> ToolBar("Leer tippen: neu · Text tippen: ändern · ziehen: verschieben · 2 Finger: drehen/Größe") {
-                        TextButton(onClick = { tool = Tool.View }) { Text("Fertig") }
-                    }
-                    Tool.View -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilledTonalButton(onClick = { showImage = true }, Modifier.weight(1f), contentPadding = PaddingValues(4.dp)) { Text("Bild") }
-                        FilledTonalButton(onClick = { showAdjust = true }, Modifier.weight(1f), contentPadding = PaddingValues(4.dp)) { Text("Korrektur") }
-                        FilledTonalButton(onClick = { tool = Tool.Paint }, Modifier.weight(1f), contentPadding = PaddingValues(4.dp)) { Text("Pinsel") }
-                        FilledTonalButton(onClick = { tool = Tool.Text }, Modifier.weight(1f), contentPadding = PaddingValues(4.dp)) { Text("Text") }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(onClick = { run("edit.undo", "{}") }, enabled = d.canUndo, modifier = Modifier.weight(1f)) { Text("↶ Zurück") }
-                    FilledTonalButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo, modifier = Modifier.weight(1f)) { Text("↷ Vor") }
-                    Button(onClick = { showLayers = true }, modifier = Modifier.weight(1f)) { Text("Ebenen") }
-                }
-            }
-            if (showLayers) LayersSheet(d, onDismiss = { showLayers = false }, run = run)
-            if (showImage) ImageSheet(d, onDismiss = { showImage = false }, onCrop = {
-                crop = Rect(0f, 0f, d.width.toFloat(), d.height.toFloat())
-                tool = Tool.Crop
-            }, run = run)
-            if (showAdjust) AdjustSheet(d, onDismiss = { showAdjust = false }, run = run)
-            if (showExport) ExportSheet(fileName, onDismiss = { showExport = false }) { lastAction = it }
-            val maxText = (max(d.width, d.height) / 2f).coerceAtLeast(64f)
-            fun runs(t: TextSpec): String {
-                val r = JSONObject().put("start", 0).put("end", t.text.length).put("size", (t.sizePx * 72f / d.resolution).toDouble()).put("color", t.color.hex())
-                t.font?.let { r.put("font", it) }
-                r.put("fauxBold", t.bold).put("fauxItalic", t.italic).put("underline", t.underline).put("strikethrough", t.strike)
-                return r.toString()
-            }
-            textAt?.let { at ->
-                TextDialog("Neuer Text", lastText.copy(text = "", sizePx = (d.height / 10f).coerceIn(12f, maxText)), maxText, onDismiss = { textAt = null }) { t ->
-                    textAt = null
-                    lastText = t
-                    val p = JSONObject(runs(t)).apply { remove("start"); remove("end") }
-                        .put("x", at.x.toDouble()).put("y", at.y.toDouble()).put("text", t.text)
-                    runThen("type.create", p.toString()) {
-                        val id = doc?.active?.id
-                        if (id != null && t.opacity < 0.995f) run("layer.setProps", """{"layer":$id,"opacity":${t.opacity}}""")
+                }) { filterItem = null }
+                else -> ToolRow {
+                    when (tab) {
+                        Tab.Filter -> FILTER_ITEMS.forEach { f -> ToolItem(f.icon, f.german) { filterItem = f } }
+                        Tab.Text -> {
+                            ToolItem(Icons.Outlined.TextFields, "Neuer Text") { textAt = Offset(d.width / 2f, d.height / 2f) }
+                            ToolHint("Aufs Bild tippen: neuer Text · Text tippen: ändern · ziehen: verschieben · 2 Finger: drehen/Größe")
+                        }
+                        Tab.Insert -> {
+                            ToolItem(Icons.Outlined.AddPhotoAlternate, "Bild / Logo") { placePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                            ToolItem(Icons.Outlined.Layers, "Ebenen") { showLayers = true }
+                            ToolHint("Eingefügtes ziehen: verschieben · 2 Finger: drehen/Größe")
+                        }
+                        Tab.Image -> {
+                            ToolItem(Icons.Outlined.Crop, "Zuschneiden") {
+                                crop = Rect(0f, 0f, d.width.toFloat(), d.height.toFloat())
+                                tool = Tool.Crop
+                            }
+                            ToolItem(Icons.Outlined.Rotate90DegreesCcw, "Links") { run("image.imageRotation.90ccw", "{}") }
+                            ToolItem(Icons.Outlined.Rotate90DegreesCw, "Rechts") { run("image.imageRotation.90cw", "{}") }
+                            ToolItem(Icons.Outlined.Flip, "Spiegeln") { run("image.imageRotation.flipCanvasHorizontal", "{}") }
+                            ToolItem(Icons.Outlined.Brush, "Pinsel") { tool = Tool.Paint }
+                            ToolItem(Icons.Outlined.Straighten, "Mehr") { showImage = true }
+                        }
                     }
                 }
             }
-            textEdit?.let { (id, old) ->
-                TextDialog("Text bearbeiten", old.copy(sizePx = old.sizePx.coerceIn(8f, maxText)), maxText, onDismiss = { textEdit = null }) { t ->
-                    textEdit = null
-                    lastText = t
-                    runThen("type.edit", """{"layer":$id,"text":${JSONObject.quote(t.text)},"runs":[${runs(t)}]}""") {
-                        if (kotlin.math.abs(t.opacity - old.opacity) > 0.005f) run("layer.setProps", """{"layer":$id,"opacity":${t.opacity}}""")
+            // Reiter: nur Schrift, der gewählte mit kleinem Dreieck darüber.
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                Tab.entries.forEach { t ->
+                    val on = t == tab
+                    Column(
+                        Modifier.clip(MaterialTheme.shapes.small).clickable {
+                            tab = t
+                            filterItem = null
+                            tool = when (t) { Tab.Text -> Tool.Text; Tab.Insert -> Tool.Move; else -> Tool.View }
+                        }.padding(horizontal = 10.dp, vertical = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text("▼", fontSize = 9.sp, color = if (on) MaterialTheme.colorScheme.primary else Color.Transparent)
+                        Text(
+                            t.label, fontSize = 16.sp, letterSpacing = 0.5.sp,
+                            fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
+                            color = if (on) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        )
                     }
                 }
             }
         }
     }
+    if (showLayers) LayersSheet(d, onDismiss = { showLayers = false }, run = run)
+    if (showImage) ImageSheet(d, onDismiss = { showImage = false }, onCrop = {
+        crop = Rect(0f, 0f, d.width.toFloat(), d.height.toFloat())
+        tool = Tool.Crop
+    }, run = run)
+    if (showExport) ExportSheet(fileName, onDismiss = { showExport = false }) { lastAction = it }
+        val maxText = (max(d.width, d.height) / 2f).coerceAtLeast(64f)
+        fun runs(t: TextSpec): String {
+            val r = JSONObject().put("start", 0).put("end", t.text.length).put("size", (t.sizePx * 72f / d.resolution).toDouble()).put("color", t.color.hex())
+            t.font?.let { r.put("font", it) }
+            r.put("fauxBold", t.bold).put("fauxItalic", t.italic).put("underline", t.underline).put("strikethrough", t.strike)
+            return r.toString()
+        }
+        textAt?.let { at ->
+            TextDialog("Neuer Text", lastText.copy(text = "", sizePx = (d.height / 10f).coerceIn(12f, maxText)), maxText, onDismiss = { textAt = null }) { t ->
+                textAt = null
+                lastText = t
+                val p = JSONObject(runs(t)).apply { remove("start"); remove("end") }
+                    .put("x", at.x.toDouble()).put("y", at.y.toDouble()).put("text", t.text)
+                runThen("type.create", p.toString()) {
+                    val id = doc?.active?.id
+                    if (id != null && t.opacity < 0.995f) run("layer.setProps", """{"layer":$id,"opacity":${t.opacity}}""")
+                }
+            }
+        }
+        textEdit?.let { (id, old) ->
+            TextDialog("Text bearbeiten", old.copy(sizePx = old.sizePx.coerceIn(8f, maxText)), maxText, onDismiss = { textEdit = null }) { t ->
+                textEdit = null
+                lastText = t
+                runThen("type.edit", """{"layer":$id,"text":${JSONObject.quote(t.text)},"runs":[${runs(t)}]}""") {
+                    if (kotlin.math.abs(t.opacity - old.opacity) > 0.005f) run("layer.setProps", """{"layer":$id,"opacity":${t.opacity}}""")
+                }
+            }
+        }
+}
+
+/** Waagerechte Werkzeugreihe ohne Kästen. */
+@Composable
+private fun ToolRow(content: @Composable RowScope.() -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+@Composable
+private fun ToolItem(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Column(
+        Modifier.clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp).widthIn(min = 56.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(icon, null, Modifier.size(28.dp))
+        Text(label, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun ToolHint(text: String) {
+    Text(text, Modifier.widthIn(max = 260.dp).padding(start = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 /** Häufige Engine-Meldungen auf Deutsch; unbekannte bleiben, wie sie sind. */

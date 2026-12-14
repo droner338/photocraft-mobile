@@ -57,6 +57,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
 import kotlin.math.roundToInt
 
 /** Farben für Pinsel und Text. */
@@ -74,7 +77,7 @@ fun Color.hex(): String {
 fun ColorRow(selected: Color, onPick: (Color) -> Unit) {
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         SWATCHES.forEach { c ->
-            val ring = if (c == selected) MaterialTheme.colorScheme.primary else Color(0x55FFFFFF)
+            val ring = if (c == selected) MaterialTheme.colorScheme.primary else Color(0x33000000)
             Box(
                 Modifier.size(34.dp).border(if (c == selected) 3.dp else 1.dp, ring, CircleShape).padding(3.dp)
                     .background(c, CircleShape).clickable { onPick(c) },
@@ -145,56 +148,72 @@ fun ImageSheet(doc: DocInfo, onDismiss: () -> Unit, onCrop: () -> Unit, run: (St
     }
 }
 
-// ---------------------------------------------------------------- Korrekturen (als Korrekturebenen)
+// ---------------------------------------------------------------- Filter (Korrekturebenen und Bildfilter)
 
-private data class AdjustKind(val key: String, val german: String, val sliders: List<AdjustSlider>)
-private data class AdjustSlider(val key: String, val german: String, val range: ClosedFloatingPointRange<Float>, val decimals: Int = 0)
+data class AdjustSlider(val key: String, val german: String, val range: ClosedFloatingPointRange<Float>, val decimals: Int = 0)
 
-private val ADJUST_KINDS = listOf(
-    AdjustKind("brightnessContrast", "Helligkeit/Kontrast", listOf(
-        AdjustSlider("brightness", "Helligkeit", -150f..150f), AdjustSlider("contrast", "Kontrast", -50f..100f))),
-    AdjustKind("hueSaturation", "Farbton/Sättigung", listOf(
-        AdjustSlider("hue", "Farbton", -180f..180f), AdjustSlider("saturation", "Sättigung", -100f..100f),
-        AdjustSlider("lightness", "Helligkeit", -100f..100f))),
-    AdjustKind("exposure", "Belichtung", listOf(
-        AdjustSlider("exposure", "Belichtung", -5f..5f, 2), AdjustSlider("offset", "Versatz", -0.5f..0.5f, 3),
-        AdjustSlider("gamma", "Gamma", 0.1f..3f, 2))),
-    AdjustKind("vibrance", "Dynamik", listOf(
-        AdjustSlider("vibrance", "Dynamik", -100f..100f), AdjustSlider("saturation", "Sättigung", -100f..100f),
-        AdjustSlider("temperature", "Temperatur", -100f..100f), AdjustSlider("tint", "Tönung", -100f..100f))),
+/** Eintrag im Filter-Tab: [kind] = Korrekturebene (jederzeit änderbar), sonst Bildfilter [filter] auf die aktive Ebene. */
+data class FilterItem(
+    val german: String,
+    val icon: ImageVector,
+    val kind: String? = null,
+    val sliders: List<AdjustSlider> = emptyList(),
+    val filter: String? = null,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+val FILTER_ITEMS = listOf(
+    FilterItem("Helligkeit", Icons.Outlined.LightMode, "brightnessContrast", listOf(
+        AdjustSlider("brightness", "Helligkeit", -150f..150f), AdjustSlider("contrast", "Kontrast", -50f..100f))),
+    FilterItem("Farbe", Icons.Outlined.Palette, "hueSaturation", listOf(
+        AdjustSlider("hue", "Farbton", -180f..180f), AdjustSlider("saturation", "Sättigung", -100f..100f),
+        AdjustSlider("lightness", "Helligkeit", -100f..100f))),
+    FilterItem("Wärme", Icons.Outlined.Thermostat, "vibrance", listOf(
+        AdjustSlider("temperature", "Temperatur", -100f..100f), AdjustSlider("tint", "Tönung", -100f..100f),
+        AdjustSlider("vibrance", "Dynamik", -100f..100f), AdjustSlider("saturation", "Sättigung", -100f..100f))),
+    FilterItem("Belichtung", Icons.Outlined.Exposure, "exposure", listOf(
+        AdjustSlider("exposure", "Belichtung", -5f..5f, 2), AdjustSlider("offset", "Versatz", -0.5f..0.5f, 3),
+        AdjustSlider("gamma", "Gamma", 0.1f..3f, 2))),
+    FilterItem("Schwarzweiß", Icons.Outlined.FilterBAndW, "blackWhite"),
+    FilterItem("Weich", Icons.Outlined.BlurOn, filter = "filter.blur.gaussianBlur", sliders = listOf(AdjustSlider("radius", "Radius", 0.5f..40f, 1))),
+    FilterItem("Körnung", Icons.Outlined.Grain, filter = "filter.noise.addNoise", sliders = listOf(AdjustSlider("amount", "Stärke", 1f..40f))),
+)
+
+private fun num(v: Float, decimals: Int) = if (decimals == 0) v.roundToInt().toString() else "%.${decimals}f".format(java.util.Locale.ROOT, v)
+
+/** Regler für einen Filter-Eintrag, unten im Editor statt eines Fensters. */
 @Composable
-fun AdjustSheet(doc: DocInfo, onDismiss: () -> Unit, run: (String, String) -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            val active = doc.active
-            val kind = ADJUST_KINDS.firstOrNull { it.key == active?.adjust?.optString("kind") }
-            if (active != null && kind != null) {
-                Text("„${active.name}“ einstellen", style = MaterialTheme.typography.titleMedium)
-                kind.sliders.forEach { s ->
-                    val fmt: (Float) -> String = { if (s.decimals == 0) it.roundToInt().toString() else "%.${s.decimals}f".format(it) }
-                    LabeledSlider(s.german, active.adjust!!.optDouble(s.key, 0.0).toFloat(), s.range, fmt) {
-                        val v = if (s.decimals == 0) it.roundToInt().toString() else "%.${s.decimals}f".format(java.util.Locale.ROOT, it)
-                        run("layer.setAdjustment", """{"layer":${active.id},"${s.key}":$v}""")
-                    }
-                }
-                HorizontalDivider(Modifier.padding(vertical = 4.dp))
+fun FilterPanel(item: FilterItem, doc: DocInfo, run: (String, String) -> Unit, onAdjust: (item: FilterItem, layer: Long?, key: String, value: String) -> Unit, onDone: () -> Unit) {
+    // Korrekturebene dieser Art: die aktive, sonst die oberste.
+    val layer = item.kind?.let { k -> doc.active?.takeIf { it.adjust?.optString("kind") == k } ?: doc.layers.firstOrNull { it.adjust?.optString("kind") == k } }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(item.german, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            if (layer != null) TextButton(onClick = { run("layer.delete", """{"layer":${layer.id}}""") }) { Text("Entfernen") }
+            TextButton(onClick = onDone) { Text("Fertig") }
+        }
+        if (item.kind != null) {
+            if (item.sliders.isEmpty()) {
+                Text(
+                    if (layer != null) "Ist aktiv. „Entfernen“ nimmt es wieder weg." else "Tippe auf „Anwenden“.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (layer == null) TextButton(onClick = { run("layer.newAdjustmentLayer.${item.kind}", """{"name":"${item.german}"}""") }) { Text("Anwenden") }
             }
-            Text("Neue Korrekturebene", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "Wirkt auf alle Ebenen darunter und lässt sich jederzeit ändern oder ausblenden.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            ADJUST_KINDS.chunked(2).forEach { pair ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    pair.forEach { k ->
-                        OutlinedButton(onClick = { run("layer.newAdjustmentLayer.${k.key}", """{"name":"${k.german}"}""") }, Modifier.weight(1f)) {
-                            Text(k.german)
-                        }
-                    }
-                }
+            item.sliders.forEach { s ->
+                val v = layer?.adjust?.optDouble(s.key, 0.0)?.toFloat() ?: 0f
+                LabeledSlider(s.german, v, s.range, { num(it, s.decimals) }) { nv -> onAdjust(item, layer?.id, s.key, num(nv, s.decimals)) }
+            }
+        } else {
+            var values by remember(item) { mutableStateOf(item.sliders.associate { it.key to (it.range.start + it.range.endInclusive) / 6f }) }
+            item.sliders.forEach { s ->
+                LabeledSlider(s.german, values[s.key]!!, s.range, { num(it, s.decimals) }, onChange = { values = values + (s.key to it) }) { values = values + (s.key to it) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Wirkt auf: ${doc.active?.name ?: "–"}", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                TextButton(onClick = {
+                    val extra = if (item.filter == "filter.noise.addNoise") ""","monochromatic":true""" else ""
+                    run(item.filter!!, values.entries.joinToString(",", "{", "$extra}") { (k, v) -> "\"$k\":${num(v, 2)}" })
+                }) { Text("Anwenden") }
             }
         }
     }
