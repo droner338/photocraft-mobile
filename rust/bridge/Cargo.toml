@@ -1,0 +1,28 @@
+[package]
+name = "photocraft-android-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "photocraft_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+photocraft-engine = { path = "../../photocraft/crates/engine" }
+photocraft-compose = { path = "../../photocraft/crates/compose" }
+jni = "0.21"
+photocraft-doc = { path = "../../photocraft/crates/doc" }
+# Gleiche Version wie photocraft-gpu, damit später dessen Compositor nutzbar ist.
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "wgsl", "vulkan"] }
+raw-window-handle = "0.6"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", default-features = false, features = ["rwh_06"] }
+
+[dev-dependencies]
+craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "b0b8826f6da9b8b908cc181bb6791ded6c9d4470" }
+image = { version = "0.25", default-features = false, features = ["png"] }

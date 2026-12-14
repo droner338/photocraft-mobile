@@ -1,0 +1,13 @@
+# Build-Ausgaben
+/rust/target/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/.kotlin/
+/android/local.properties
+# Von cargo-ndk erzeugt (74 MB), wird beim Build neu gebaut
+/android/app/src/main/jniLibs/
+# Erzeugte Testdateien (rust/bridge/examples/make_psd.rs, smoke.rs)
+/testdata/
+.idea/
+*.iml

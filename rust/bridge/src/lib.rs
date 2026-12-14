@@ -1,0 +1,123 @@
+//! JNI-Brücke zwischen der Android-App (Kotlin) und der unveränderten PhotoCraft-Engine.
+//!
+//! - `engine`: Engine-Thread mit der `Session`, Öffnen und bandweises Rendern
+//! - `render`: GPU-Canvas über wgpu/Vulkan (nur Android)
+
+pub mod engine;
+#[cfg(target_os = "android")]
+mod render;
+
+/// PC-Test: öffnet ein Bild aus Bytes wie die App und gibt `[breite, höhe, argb…]` (nicht vormultipliziert) zurück.
+pub fn decode_to_argb(name: &str, bytes: &[u8]) -> Result<Vec<i32>, String> {
+    let mut session = photocraft_engine::Session::new();
+    let img = engine::open_and_render(&mut session, name, bytes)?;
+    let mut out = Vec::with_capacity(2 + img.rgba.len() / 4);
+    out.push(img.width as i32);
+    out.push(img.height as i32);
+    out.extend(img.rgba.chunks_exact(4).map(|p| {
+        let a = u32::from(p[3]);
+        let un = |c: u8| if a == 0 { 0 } else { ((u32::from(c) * 255 + a / 2) / a).min(255) };
+        ((a << 24) | (un(p[0]) << 16) | (un(p[1]) << 8) | un(p[2])) as i32
+    }));
+    Ok(out)
+}
+
+#[cfg(target_os = "android")]
+mod jni_api {
+    use std::path::PathBuf;
+    use std::sync::mpsc::sync_channel;
+    use std::time::Instant;
+
+    use jni::JNIEnv;
+    use jni::objects::{JByteArray, JClass, JObject, JString};
+    use jni::sys::{jfloat, jint, jintArray, jstring};
+
+    use crate::engine;
+    use crate::render::{self, Cmd};
+
+    fn throw(env: &mut JNIEnv, msg: &str) {
+        let _ = env.throw_new("java/lang/RuntimeException", msg);
+    }
+
+    fn string(env: &mut JNIEnv, s: &JString) -> String {
+        env.get_string(s).map(Into::into).unwrap_or_default()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_init(mut env: JNIEnv, _c: JClass, files: JString, cache: JString, memory_limit_mb: jint) {
+        let cfg = engine::Config {
+            files_dir: PathBuf::from(string(&mut env, &files)),
+            cache_dir: PathBuf::from(string(&mut env, &cache)),
+            memory_limit_mb: memory_limit_mb.max(0) as u32,
+        };
+        engine::start(cfg);
+    }
+
+    /// Öffnet eine Datei und zeigt sie im Canvas. Ergebnis: `[breite, höhe, millisekunden]`.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_open(mut env: JNIEnv, _c: JClass, name: JString, data: JByteArray) -> jintArray {
+        let name = string(&mut env, &name);
+        let bytes = match env.convert_byte_array(&data) {
+            Ok(b) => b,
+            Err(e) => {
+                throw(&mut env, &e.to_string());
+                return std::ptr::null_mut();
+            }
+        };
+        let start = Instant::now();
+        let result = engine::run(move |s| engine::open_and_render(s, &name, &bytes)).and_then(|r| r);
+        match result {
+            Ok(img) => {
+                let info = [img.width as i32, img.height as i32, start.elapsed().as_millis() as i32];
+                render::send(Cmd::Image(img));
+                match env.new_int_array(3) {
+                    Ok(arr) => {
+                        let _ = env.set_int_array_region(&arr, 0, &info);
+                        arr.into_raw()
+                    }
+                    Err(e) => {
+                        throw(&mut env, &e.to_string());
+                        std::ptr::null_mut()
+                    }
+                }
+            }
+            Err(msg) => {
+                throw(&mut env, &msg);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_surfaceCreated(env: JNIEnv, _c: JClass, surface: JObject, width: jint, height: jint) {
+        // SAFETY: `surface` ist ein gültiges android.view.Surface aus SurfaceHolder.Callback.
+        let window = unsafe { ndk::native_window::NativeWindow::from_surface(env.get_raw().cast(), surface.as_raw().cast()) };
+        if let Some(window) = window {
+            render::send(Cmd::Resize(width.max(1) as u32, height.max(1) as u32));
+            render::send(Cmd::Surface(window));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_surfaceChanged(_env: JNIEnv, _c: JClass, width: jint, height: jint) {
+        render::send(Cmd::Resize(width.max(1) as u32, height.max(1) as u32));
+    }
+
+    /// Wartet, bis der Renderer die Fläche losgelassen hat; danach darf Android sie zerstören.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_surfaceDestroyed(_env: JNIEnv, _c: JClass) {
+        let (tx, rx) = sync_channel(1);
+        render::send(Cmd::SurfaceGone(tx));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_setView(_env: JNIEnv, _c: JClass, scale: jfloat, ox: jfloat, oy: jfloat) {
+        render::send(Cmd::View { scale, ox, oy });
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_status(env: JNIEnv, _c: JClass) -> jstring {
+        env.new_string(render::status()).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    }
+}
