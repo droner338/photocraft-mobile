@@ -222,6 +222,10 @@ private class Mover {
 
 private enum class Tool { View, Crop, Paint, Text, Move }
 
+/** Meldung nach dem Speichern über den Download-Knopf (als Popup angezeigt). */
+private const val SAVED_MSG = "saved"
+private const val SHARED_MSG = "shared"
+
 /** Hintergrund um das Bild (wie die Löschfarbe im Renderer). */
 private val CANVAS_BG = Color(0xFFF4F2F4)
 
@@ -425,12 +429,24 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     }
 
     var saving by remember { mutableStateOf(false) }
+    var shareWaiting by remember { mutableStateOf(false) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    androidx.compose.runtime.DisposableEffect(lifecycle) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME && shareWaiting) {
+                shareWaiting = false
+                lastAction = SHARED_MSG
+            }
+        }
+        lifecycle.addObserver(obs)
+        onDispose { lifecycle.removeObserver(obs) }
+    }
     fun quickSave() {
         saving = true
         scope.launch {
             lastAction = try {
                 withContext(Dispatchers.Default) { quickSavePng(context, fileName) }
-                "Als PNG in Bilder/PhotoCraft gespeichert"
+                SAVED_MSG
             } catch (t: Throwable) {
                 "Fehler beim Speichern: ${t.message ?: t}"
             }
@@ -729,8 +745,22 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                     }
                 }
 
-            if (lastAction.startsWith("Fehler")) { // nur Fehler anzeigen, keine Erfolgsmeldungen
+            if (lastAction.startsWith("Fehler")) { // sonst nur Fehler anzeigen, keine Erfolgsmeldungen
                 Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint(lastAction) }
+            }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = lastAction == SAVED_MSG || lastAction == SHARED_MSG,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
+                enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.slideInVertically { it / 2 },
+                exit = androidx.compose.animation.fadeOut(),
+            ) {
+                Row(
+                    Modifier.background(Color(0xE6222222), androidx.compose.foundation.shape.RoundedCornerShape(50)).padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.CheckCircle, null, Modifier.size(20.dp), tint = Color(0xFFFFB3D1))
+                    Text(if (lastAction == SHARED_MSG) "Bild geteilt" else "Bild gespeichert", Modifier.padding(start = 8.dp), color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                }
             }
         }
 
@@ -811,7 +841,13 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         crop = Rect(0f, 0f, d.width.toFloat(), d.height.toFloat())
         tool = Tool.Crop
     }, run = run)
-    if (showExport) ExportSheet(fileName, onDismiss = { showExport = false }) { lastAction = it }
+    if (showExport) ExportSheet(fileName, onDismiss = { showExport = false }) {
+        when (it) {
+            "Geteilt" -> shareWaiting = true // Popup erst nach der Rückkehr aus der Teilen-Auswahl
+            "In Galerie gespeichert", "Gespeichert" -> lastAction = SAVED_MSG
+            else -> lastAction = it
+        }
+    }
         val maxText = (max(d.width, d.height) / 2f).coerceAtLeast(64f)
         fun runs(t: TextSpec): String {
             val r = JSONObject().put("start", 0).put("end", t.text.length).put("size", (t.sizePx * 72f / d.resolution).toDouble()).put("color", t.color.hex())
