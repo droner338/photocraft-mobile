@@ -349,7 +349,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         val params = StringBuilder("""{"layer":$id,"dx":$ix,"dy":$iy,"coalesce":"${mover.key}"""")
         if (turn) { params.append(""","rotate":$rot"""); mover.rotation = 0f }
         if (grow) { params.append(""","scaleX":${sc * 100f},"scaleY":${sc * 100f}"""); mover.scale = 1f }
-        params.append(""","stepName":"Text verschieben"}""")
+        params.append("}")
         mover.busy = true
         runThen("edit.transform", params.toString()) {
             mover.busy = false
