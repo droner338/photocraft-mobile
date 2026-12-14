@@ -729,7 +729,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                     }
                 }
 
-            if (lastAction.isNotEmpty()) {
+            if (lastAction.startsWith("Fehler")) { // nur Fehler anzeigen, keine Erfolgsmeldungen
                 Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint(lastAction) }
             }
         }
