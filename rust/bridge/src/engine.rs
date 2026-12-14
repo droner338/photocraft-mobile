@@ -114,7 +114,90 @@ pub fn open_and_render(session: &mut Session, name: &str, bytes: &[u8]) -> Resul
 
 /// Rendert das ganze Dokument bandweise in vormultipliziertes RGBA8.
 pub fn render_rgba(doc: &photocraft_doc::Document) -> Result<Image, String> {
-    let rect = doc.bounds();
+    render_rect(doc, doc.bounds())
+}
+
+// ---------------------------------------------------------------------------------------------
+// M3: Ebenen, Befehle, Teil-Neuzeichnen
+
+/// Ein neu gerenderter Bereich des Bildes (vormultipliziertes RGBA8).
+pub struct Patch {
+    pub x: u32,
+    pub y: u32,
+    pub image: Image,
+}
+
+/// Was nach einem Befehl neu gezeichnet werden muss.
+pub enum Redraw {
+    Nothing,
+    Region(Patch),
+    Full(Image),
+}
+
+/// Ebenen und Verlaufszustand für die App, als JSON. Ebenen von oben nach unten.
+pub fn state_json(session: &Session, last_render_ms: u128) -> String {
+    let Some(st) = session.active() else { return "{\"layers\":[]}".into() };
+    let doc = &st.doc;
+    let active = st.active_layer();
+    let selected = st.selected_layers();
+    let mut layers: Vec<serde_json::Value> = doc
+        .walk()
+        .into_iter()
+        .map(|(_, depth, l)| {
+            serde_json::json!({
+                "id": l.id.0,
+                "name": l.name,
+                "kind": l.content.kind_name(),
+                "depth": depth,
+                "visible": l.visible,
+                "opacity": (l.opacity * 100.0).round() as i32,
+                "blend": l.blend.key(),
+                "active": Some(l.id) == active,
+                "selected": selected.contains(&l.id),
+            })
+        })
+        .collect();
+    layers.reverse();
+    serde_json::json!({
+        "width": doc.size.width,
+        "height": doc.size.height,
+        "layers": layers,
+        "canUndo": session.is_enabled("edit.undo"),
+        "canRedo": session.is_enabled("edit.redo"),
+        "renderMs": last_render_ms,
+    })
+    .to_string()
+}
+
+/// Füllmethoden, die auch in PSD gespeichert werden können: `[[key, englischer Name], …]`.
+pub fn blend_modes_json() -> String {
+    let modes: Vec<[&str; 2]> = photocraft_color::BlendMode::layer_modes().filter(|m| m.has_psd_equivalent()).map(|m| [m.key(), m.label()]).collect();
+    serde_json::to_string(&modes).unwrap_or_else(|_| "[]".into())
+}
+
+/// Führt einen Engine-Befehl aus und bestimmt, was neu gezeichnet werden muss.
+/// Nur Pixeländerungen mit gemeldetem Schadensbereich werden teilweise neu gerendert;
+/// Rückgängig/Wiederholen rendern sicherheitshalber ganz.
+pub fn command(session: &mut Session, id: &str, params: &str) -> Result<Redraw, String> {
+    let params: serde_json::Value = if params.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(params).map_err(|e| e.to_string())? };
+    let before = session.active().map(|st| st.doc.clone());
+    session.execute(id, params).map_err(|e| e.to_string())?;
+    let Some(st) = session.active() else { return Ok(Redraw::Nothing) };
+    let changed = before.as_ref().is_none_or(|b| !std::sync::Arc::ptr_eq(b, &st.doc));
+    if !changed {
+        return Ok(Redraw::Nothing);
+    }
+    let bounds = st.doc.bounds();
+    let full = matches!(id, "edit.undo" | "edit.redo") || st.doc.size != before.as_ref().map_or(st.doc.size, |b| b.size);
+    match st.last_damage.map(|d| d.intersect(&bounds)) {
+        Some(d) if !full && (d.width() == 0 || d.height() == 0) => Ok(Redraw::Nothing),
+        Some(d) if !full && d != bounds => Ok(Redraw::Region(Patch { x: (d.x0 - bounds.x0) as u32, y: (d.y0 - bounds.y0) as u32, image: render_rect(&st.doc, d)? })),
+        _ => Ok(Redraw::Full(render_rgba(&st.doc)?)),
+    }
+}
+
+/// Rendert einen Ausschnitt bandweise in vormultipliziertes RGBA8.
+pub fn render_rect(doc: &photocraft_doc::Document, rect: photocraft_doc::Rect) -> Result<Image, String> {
     let (w, h) = (rect.width(), rect.height());
     let mut rgba = Vec::new();
     rgba.try_reserve_exact(w as usize * h as usize * 4).map_err(|_| format!("Zu wenig Speicher für {w}×{h} px"))?;

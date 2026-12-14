@@ -22,6 +22,8 @@ pub enum Cmd {
     /// Bildpunkt (x, y) erscheint auf dem Schirm bei (x·scale + ox, y·scale + oy).
     View { scale: f32, ox: f32, oy: f32 },
     Image(Image),
+    /// Ersetzt einen Bereich des aktuellen Bildes.
+    Patch(crate::engine::Patch),
 }
 
 static RENDER: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
@@ -58,6 +60,14 @@ struct Vertex {
 struct Tile {
     bind_group: wgpu::BindGroup,
     vertices: wgpu::Buffer,
+    texture: wgpu::Texture,
+    /// Lage im Bild.
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    /// CPU-Kopie aller Mip-Stufen, damit Teil-Updates die Stufen darunter neu berechnen können.
+    levels: Vec<Vec<u8>>,
 }
 
 struct Gpu {
@@ -159,6 +169,13 @@ impl Renderer {
             Cmd::Image(img) => {
                 self.pending_image = Some(img);
                 self.upload();
+            }
+            Cmd::Patch(p) => {
+                if let Some(gpu) = &self.gpu {
+                    for tile in &mut self.tiles {
+                        gpu.patch_tile(tile, &p);
+                    }
+                }
             }
         }
     }
@@ -402,6 +419,7 @@ impl Gpu {
             let start = row as usize * stride + x0 as usize * 4;
             level.extend_from_slice(&img.rgba[start..start + w as usize * 4]);
         }
+        let mut stack = Vec::with_capacity(levels as usize);
         let (mut lw, mut lh) = (w, h);
         for mip in 0..levels {
             self.queue.write_texture(
@@ -412,10 +430,12 @@ impl Gpu {
             );
             if mip + 1 < levels {
                 let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
-                level = downsample(&level, lw, lh, nw, nh);
+                let next = downsample(&level, lw, lh, nw, nh);
+                stack.push(std::mem::replace(&mut level, next));
                 (lw, lh) = (nw, nh);
             }
         }
+        stack.push(level);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tile"),
@@ -441,7 +461,66 @@ impl Gpu {
             mapped_at_creation: false,
         });
         self.queue.write_buffer(&vertices, 0, bytemuck::cast_slice(&quad));
-        Tile { bind_group, vertices }
+        Tile { bind_group, vertices, texture, x0, y0, w, h, levels: stack }
+    }
+
+    /// Übernimmt den Teil von `p`, der in `tile` liegt, und rechnet die Mip-Stufen nur dort neu.
+    fn patch_tile(&self, tile: &mut Tile, p: &crate::engine::Patch) {
+        // Schnitt in Kachelkoordinaten.
+        let x0 = p.x.max(tile.x0);
+        let y0 = p.y.max(tile.y0);
+        let x1 = (p.x + p.image.width).min(tile.x0 + tile.w);
+        let y1 = (p.y + p.image.height).min(tile.y0 + tile.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (mut rx0, mut ry0, mut rx1, mut ry1) = (x0 - tile.x0, y0 - tile.y0, x1 - tile.x0, y1 - tile.y0);
+        {
+            let level = &mut tile.levels[0];
+            let row_bytes = ((rx1 - rx0) * 4) as usize;
+            for y in ry0..ry1 {
+                let src = ((y + tile.y0 - p.y) * p.image.width + (rx0 + tile.x0 - p.x)) as usize * 4;
+                let dst = (y * tile.w + rx0) as usize * 4;
+                level[dst..dst + row_bytes].copy_from_slice(&p.image.rgba[src..src + row_bytes]);
+            }
+        }
+        let (mut lw, mut lh) = (tile.w, tile.h);
+        for mip in 0..tile.levels.len() {
+            if mip > 0 {
+                let (pw, ph) = (lw, lh);
+                (lw, lh) = ((lw / 2).max(1), (lh / 2).max(1));
+                (rx0, ry0, rx1, ry1) = (rx0 / 2, ry0 / 2, rx1.div_ceil(2).min(lw), ry1.div_ceil(2).min(lh));
+                let (prev, rest) = tile.levels.split_at_mut(mip);
+                downsample_region(&prev[mip - 1], pw, ph, &mut rest[0], lw, lh, (rx0, ry0, rx1, ry1));
+            }
+            // Nur den geänderten Ausschnitt hochladen.
+            let level = &tile.levels[mip];
+            let offset = (ry0 * lw + rx0) as u64 * 4;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tile.texture, mip_level: mip as u32, origin: wgpu::Origin3d { x: rx0, y: ry0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                level,
+                wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(lw * 4), rows_per_image: Some(lh) },
+                wgpu::Extent3d { width: rx1 - rx0, height: ry1 - ry0, depth_or_array_layers: 1 },
+            );
+        }
+    }
+}
+
+/// Wie [`downsample`], aber nur für den Bereich `r` (in Zielkoordinaten) und in ein bestehendes Ziel.
+fn downsample_region(src: &[u8], w: u32, h: u32, dst: &mut [u8], nw: u32, _nh: u32, r: (u32, u32, u32, u32)) {
+    let (w, h) = (w as usize, h as usize);
+    for y in r.1 as usize..r.3 as usize {
+        let (y0, y1) = ((y * 2).min(h - 1), (y * 2 + 1).min(h - 1));
+        for x in r.0 as usize..r.2 as usize {
+            let (x0, x1) = ((x * 2).min(w - 1), (x * 2 + 1).min(w - 1));
+            for c in 0..4 {
+                let s = u32::from(src[(y0 * w + x0) * 4 + c])
+                    + u32::from(src[(y0 * w + x1) * 4 + c])
+                    + u32::from(src[(y1 * w + x0) * 4 + c])
+                    + u32::from(src[(y1 * w + x1) * 4 + c]);
+                dst[(y * nw as usize + x) * 4 + c] = ((s + 2) / 4) as u8;
+            }
+        }
     }
 }
 

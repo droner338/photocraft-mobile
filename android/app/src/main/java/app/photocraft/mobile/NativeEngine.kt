@@ -25,4 +25,13 @@ object NativeEngine {
 
     /** Letzte Meldung des Renderers, z. B. der GPU-Name. */
     external fun status(): String
+
+    /** Ebenen (oben zuerst) und Verlaufszustand als JSON. Blockiert kurz. */
+    external fun state(): String
+
+    /** Führt einen Engine-Befehl aus, zeichnet neu, gibt den neuen Zustand als JSON zurück. Blockiert. */
+    external fun command(id: String, paramsJson: String): String
+
+    /** Füllmethoden als JSON: [[key, englischer Name], …]. */
+    external fun blendModes(): String
 }

@@ -21,6 +21,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -128,6 +130,22 @@ private fun EditorScreen() {
     val scope = rememberCoroutineScope()
     val view = remember { CanvasView() }
     var state by remember { mutableStateOf<LoadState>(LoadState.Idle) }
+    var doc by remember { mutableStateOf<DocInfo?>(null) }
+    var showLayers by remember { mutableStateOf(false) }
+    var lastAction by remember { mutableStateOf("") }
+
+    // Engine-Befehl auf einem Hintergrund-Thread; danach Ebenen und Rückgängig-Zustand aktualisieren.
+    val run: (String, String) -> Unit = { id, params ->
+        scope.launch {
+            try {
+                val info = DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.command(id, params) })
+                doc = info
+                lastAction = "${commandGerman(id)} · ${info.renderMs} ms"
+            } catch (t: Throwable) {
+                lastAction = "Fehler: ${t.message ?: t}"
+            }
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -141,6 +159,8 @@ private fun EditorScreen() {
                 view.imageW = r[0].toFloat()
                 view.imageH = r[1].toFloat()
                 view.fit()
+                doc = DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.state() })
+                lastAction = ""
                 LoadState.Done("$name · ${r[0]}×${r[1]} px · ${bytes.size / 1024} KB · ${r[2]} ms · ${NativeEngine.status()}")
             } catch (t: Throwable) {
                 LoadState.Failed(t.message ?: t.toString())
@@ -223,8 +243,34 @@ private fun EditorScreen() {
                 is LoadState.Done -> Hint(s.info)
                 is LoadState.Failed -> Hint("Fehler: ${s.message}", MaterialTheme.colorScheme.error)
             }
+            if (lastAction.isNotEmpty()) Hint(lastAction)
+        }
+
+        // Untere Leiste: Rückgängig, Wiederholen, Ebenen.
+        doc?.let { d ->
+            Row(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().safeDrawingPadding().padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(onClick = { run("edit.undo", "{}") }, enabled = d.canUndo, modifier = Modifier.weight(1f)) { Text("↶ Zurück") }
+                FilledTonalButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo, modifier = Modifier.weight(1f)) { Text("↷ Vor") }
+                Button(onClick = { showLayers = true }, modifier = Modifier.weight(1f)) { Text("Ebenen") }
+            }
+            if (showLayers) LayersSheet(d, onDismiss = { showLayers = false }, run = run)
         }
     }
+}
+
+private fun commandGerman(id: String) = when (id) {
+    "edit.undo" -> "Rückgängig"
+    "edit.redo" -> "Wiederholt"
+    "layer.setProps" -> "Ebene geändert"
+    "layer.select" -> "Ebene gewählt"
+    "layer.new.layer" -> "Neue Ebene"
+    "layer.delete" -> "Ebene gelöscht"
+    "layer.arrange.bringForward" -> "Nach oben"
+    "layer.arrange.sendBackward" -> "Nach unten"
+    else -> id
 }
 
 @Composable

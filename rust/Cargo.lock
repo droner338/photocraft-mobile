@@ -3310,11 +3310,13 @@ dependencies = [
  "image",
  "jni",
  "ndk",
+ "photocraft-color",
  "photocraft-compose",
  "photocraft-doc",
  "photocraft-engine",
  "pollster",
  "raw-window-handle",
+ "serde_json",
  "wgpu",
 ]
 

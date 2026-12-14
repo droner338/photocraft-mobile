@@ -116,6 +116,59 @@ mod jni_api {
         render::send(Cmd::View { scale, ox, oy });
     }
 
+    static LAST_RENDER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn jstr(env: &mut JNIEnv, s: &str) -> jstring {
+        env.new_string(s).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+    }
+
+    /// Ebenen und Verlaufszustand als JSON.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_state(mut env: JNIEnv, _c: JClass) -> jstring {
+        let ms = u128::from(LAST_RENDER_MS.load(std::sync::atomic::Ordering::Relaxed));
+        match engine::run(move |s| engine::state_json(s, ms)) {
+            Ok(json) => jstr(&mut env, &json),
+            Err(e) => {
+                throw(&mut env, &e);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// Führt einen Engine-Befehl aus (z. B. `layer.setProps`), zeichnet neu und gibt den neuen Zustand als JSON zurück.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_command(mut env: JNIEnv, _c: JClass, id: JString, params: JString) -> jstring {
+        let id = string(&mut env, &id);
+        let params = string(&mut env, &params);
+        let result = engine::run(move |s| {
+            let start = Instant::now();
+            let redraw = engine::command(s, &id, &params)?;
+            let ms = start.elapsed().as_millis();
+            Ok::<_, String>((redraw, ms))
+        })
+        .and_then(|r| r);
+        match result {
+            Ok((redraw, ms)) => {
+                match redraw {
+                    engine::Redraw::Nothing => {}
+                    engine::Redraw::Region(p) => render::send(Cmd::Patch(p)),
+                    engine::Redraw::Full(img) => render::send(Cmd::Image(img)),
+                }
+                LAST_RENDER_MS.store(ms as u64, std::sync::atomic::Ordering::Relaxed);
+                Java_app_photocraft_mobile_NativeEngine_state(env, _c)
+            }
+            Err(e) => {
+                throw(&mut env, &e);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_blendModes(mut env: JNIEnv, _c: JClass) -> jstring {
+        jstr(&mut env, &engine::blend_modes_json())
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_status(env: JNIEnv, _c: JClass) -> jstring {
         env.new_string(render::status()).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
