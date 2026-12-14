@@ -1,6 +1,8 @@
 package app.photocraft.mobile
 
 import android.app.ActivityManager
+import android.content.Intent
+import java.io.File
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -56,6 +58,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.geometry.Rect
@@ -75,15 +80,48 @@ import kotlin.math.max
 import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
+    /** Bild aus „Öffnen mit“/„Teilen an“, das der Editor noch laden soll. */
+    private var incoming by mutableStateOf<Uri?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         NativeEngine.init(filesDir.absolutePath, cacheDir.absolutePath, memoryLimitMb())
+        if (savedInstanceState == null) incoming = intentUri(intent)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                Surface(Modifier.fillMaxSize()) { EditorScreen() }
+                Surface(Modifier.fillMaxSize()) { EditorScreen(incoming) { incoming = null } }
             }
         }
+    }
+
+    /** Beim Verlassen sichern: Android darf die App im Hintergrund beenden, dann wäre die Bearbeitung weg. */
+    override fun onStop() {
+        super.onStop()
+        val dir = filesDir
+        Thread {
+            runCatching {
+                val st = JSONObject(NativeEngine.state())
+                if ((st.optJSONArray("layers")?.length() ?: 0) == 0 || !st.optBoolean("canUndo")) return@runCatching
+                val tmp = File(dir, "autosave.tmp.psd").apply { delete() }
+                NativeEngine.query("file.saveACopy", JSONObject().put("path", tmp.absolutePath).toString())
+                if (tmp.length() > 0) {
+                    File(dir, AUTOSAVE_NAME).writeText(currentFileName)
+                    tmp.renameTo(File(dir, AUTOSAVE))
+                }
+            }
+        }.start()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intentUri(intent)?.let { incoming = it }
+    }
+
+    private fun intentUri(intent: Intent?): Uri? = when (intent?.action) {
+        Intent.ACTION_VIEW, Intent.ACTION_EDIT -> intent.data
+        Intent.ACTION_SEND -> intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        else -> null
     }
 
     /** 35 % des Geräte-RAMs, zwischen 512 MB und 4 GB (S23+: ~2,7 GB, S26 Ultra: ~4 GB). */
@@ -160,7 +198,7 @@ private sealed interface LoadState {
 private fun f1(v: Float) = String.format(Locale.ROOT, "%.1f", v)
 
 @Composable
-private fun EditorScreen() {
+private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val view = remember { CanvasView() }
@@ -179,6 +217,9 @@ private fun EditorScreen() {
     var textAt by remember { mutableStateOf<Offset?>(null) }
     var textEdit by remember { mutableStateOf<Triple<Long, String, Float>?>(null) }
     var textColor by remember { mutableStateOf(Color.White) }
+    var fileName by remember { mutableStateOf("bild") }
+    var showExport by remember { mutableStateOf(false) }
+    var bigFile by remember { mutableStateOf<Pair<Uri, Long>?>(null) }
 
     fun adopt(info: DocInfo) {
         doc = info
@@ -211,14 +252,11 @@ private fun EditorScreen() {
         runThen("paint.stroke", """{"points":$pts,${brush.params()}}""") { preview.clear() }
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun openWith(load: () -> Pair<String, ByteArray>) {
         state = LoadState.Loading
         scope.launch {
             state = try {
-                val (name, bytes) = withContext(Dispatchers.IO) {
-                    displayName(context, uri) to context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
-                }
+                val (name, bytes) = withContext(Dispatchers.IO) { load() }
                 val r = withContext(Dispatchers.Default) { NativeEngine.open(name, bytes) }
                 view.imageW = r[0].toFloat()
                 view.imageH = r[1].toFloat()
@@ -226,12 +264,51 @@ private fun EditorScreen() {
                 doc = DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.state() })
                 lastAction = ""
                 tool = Tool.View
+                fileName = name.substringBeforeLast('.').ifBlank { "bild" }
+                currentFileName = name
                 brush.size = (max(r[0], r[1]) / 80f).coerceIn(4f, 200f)
                 LoadState.Done("$name · ${bytes.size / 1024} KB · ${r[2]} ms · ${NativeEngine.status()}")
+            } catch (e: OutOfMemoryError) {
+                LoadState.Failed("Zu wenig Arbeitsspeicher für diese Datei.")
             } catch (t: Throwable) {
                 LoadState.Failed(t.message ?: t.toString())
             }
         }
+    }
+
+    fun open(uri: Uri) = openWith { displayName(context, uri) to context.contentResolver.openInputStream(uri)!!.use { it.readBytes() } }
+
+    val autosave = remember { File(context.filesDir, AUTOSAVE).takeIf { it.exists() } }
+    fun restore() = openWith {
+        val name = File(context.filesDir, AUTOSAVE_NAME).takeIf { it.exists() }?.readText()?.ifBlank { null } ?: "wiederhergestellt.psd"
+        "${name.substringBeforeLast('.')}.psd" to File(context.filesDir, AUTOSAVE).readBytes()
+    }
+
+    // Große Dateien erst nach Rückfrage öffnen: Ebenen-PSDs brauchen ein Vielfaches ihrer Dateigröße an RAM.
+    fun openChecked(uri: Uri) {
+        val size = fileSize(context, uri)
+        if (size > BIG_FILE_BYTES) bigFile = uri to size else open(uri)
+    }
+
+    LaunchedEffect(incoming) {
+        incoming?.let {
+            onIncomingTaken()
+            openChecked(it)
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) openChecked(uri)
+    }
+
+    bigFile?.let { (uri, size) ->
+        AlertDialog(
+            onDismissRequest = { bigFile = null },
+            title = { Text("Große Datei") },
+            text = { Text("Die Datei ist ${size / (1024 * 1024)} MB groß. Mit vielen Ebenen kann das den Arbeitsspeicher sprengen und die App beenden. Trotzdem öffnen?") },
+            confirmButton = { TextButton(onClick = { bigFile = null; open(uri) }) { Text("Öffnen") } },
+            dismissButton = { TextButton(onClick = { bigFile = null }) { Text("Abbrechen") } },
+        )
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -393,12 +470,20 @@ private fun EditorScreen() {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (tool == Tool.View) {
-                Button(onClick = { picker.launch(arrayOf("image/*", "application/octet-stream", "*/*")) }, Modifier.fillMaxWidth()) {
-                    Text("Bild oder PSD öffnen")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { picker.launch(arrayOf("image/*", "application/octet-stream", "*/*")) }, Modifier.weight(1f)) {
+                        Text("Öffnen")
+                    }
+                    if (doc != null) Button(onClick = { showExport = true }, Modifier.weight(1f)) { Text("Exportieren") }
+                }
+            }
+            if (state == LoadState.Idle && autosave != null) {
+                OutlinedButton(onClick = { restore() }, Modifier.fillMaxWidth()) {
+                    Text("Letzte Bearbeitung wiederherstellen")
                 }
             }
             when (val s = state) {
-                LoadState.Idle -> Hint("Ein Finger: verschieben · Zwei Finger: zoomen · Doppeltipp: einpassen")
+                LoadState.Idle -> Hint("Bild oder PSD öffnen · Ein Finger: verschieben · Zwei Finger: zoomen · Doppeltipp: einpassen")
                 LoadState.Loading -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 is LoadState.Done -> if (tool == Tool.View) Hint((doc?.let { "${it.width}×${it.height} px · " } ?: "") + s.info)
                 is LoadState.Failed -> Hint("Fehler: ${s.message}", MaterialTheme.colorScheme.error)
@@ -462,6 +547,7 @@ private fun EditorScreen() {
                 tool = Tool.Crop
             }, run = run)
             if (showAdjust) AdjustSheet(d, onDismiss = { showAdjust = false }, run = run)
+            if (showExport) ExportSheet(fileName, onDismiss = { showExport = false }) { lastAction = it }
             val maxText = (max(d.width, d.height) / 2f).coerceAtLeast(64f)
             textAt?.let { at ->
                 TextDialog("Neuer Text", "", (d.height / 10f).coerceIn(12f, maxText), maxText, textColor, onDismiss = { textAt = null }) { text, px, color ->
@@ -540,6 +626,23 @@ private fun Hint(text: String, color: Color = Color.White) {
         modifier = Modifier.background(Color(0x99000000), MaterialTheme.shapes.small).padding(horizontal = 8.dp, vertical = 4.dp),
     )
 }
+
+/** Automatische Sicherung beim Verlassen der App (siehe MainActivity.onStop). */
+private const val AUTOSAVE = "autosave.psd"
+private const val AUTOSAVE_NAME = "autosave.name"
+
+/** Dateiname des offenen Dokuments, für die automatische Sicherung. */
+private var currentFileName = "bild"
+
+/** Ab dieser Dateigröße fragt die App vor dem Öffnen nach. */
+private const val BIG_FILE_BYTES = 200L * 1024 * 1024
+
+private fun fileSize(context: android.content.Context, uri: Uri): Long =
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+        } ?: -1L
+    }.getOrDefault(-1L)
 
 private fun displayName(context: android.content.Context, uri: Uri): String =
     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->

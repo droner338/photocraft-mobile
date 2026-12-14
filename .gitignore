@@ -11,3 +11,9 @@
 /testdata/
 .idea/
 *.iml
+
+# Signaturschlüssel-Einstellungen (Passwörter)
+android/keystore.properties
+*.jks
+*.keystore
+/release/

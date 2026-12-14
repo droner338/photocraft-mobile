@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Drei gestapelte Ebenen und ein Pinselpunkt, innerhalb der sicheren Zone (Mitte 66×66). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- unterste Ebene -->
+    <path android:fillColor="#66FFFFFF"
+        android:pathData="M54,72 L80,59 L76,57 L54,68 L32,57 L28,59 Z" />
+    <!-- mittlere Ebene -->
+    <path android:fillColor="#B3FFFFFF"
+        android:pathData="M54,64 L80,51 L76,49 L54,60 L32,49 L28,51 Z" />
+    <!-- oberste Ebene -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M54,56 L80,43 L54,30 L28,43 Z" />
+    <!-- Pinselpunkt -->
+    <path android:fillColor="#FFFFB74D"
+        android:pathData="M72,32 m-6,0 a6,6 0 1,0 12,0 a6,6 0 1,0 -12,0" />
+</vector>
