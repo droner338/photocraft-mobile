@@ -164,6 +164,20 @@ mod jni_api {
         }
     }
 
+    /// Abfrage ohne Neuzeichnen, Ergebnis als JSON.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_query(mut env: JNIEnv, _c: JClass, id: JString, params: JString) -> jstring {
+        let id = string(&mut env, &id);
+        let params = string(&mut env, &params);
+        match engine::run(move |s| engine::query(s, &id, &params)).and_then(|r| r) {
+            Ok(json) => jstr(&mut env, &json),
+            Err(e) => {
+                throw(&mut env, &e);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_blendModes(mut env: JNIEnv, _c: JClass) -> jstring {
         jstr(&mut env, &engine::blend_modes_json())

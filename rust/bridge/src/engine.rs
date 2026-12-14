@@ -154,6 +154,8 @@ pub fn state_json(session: &Session, last_render_ms: u128) -> String {
                 "blend": l.blend.key(),
                 "active": Some(l.id) == active,
                 "selected": selected.contains(&l.id),
+                "hasMask": l.mask.is_some(),
+                "adjust": adjust_json(&l.content),
             })
         })
         .collect();
@@ -161,12 +163,32 @@ pub fn state_json(session: &Session, last_render_ms: u128) -> String {
     serde_json::json!({
         "width": doc.size.width,
         "height": doc.size.height,
+        "resolution": doc.resolution_dpi,
         "layers": layers,
         "canUndo": session.is_enabled("edit.undo"),
         "canRedo": session.is_enabled("edit.redo"),
         "renderMs": last_render_ms,
     })
     .to_string()
+}
+
+/// Werte der Korrekturen, die die App bearbeiten kann (gleiche Einheiten wie die Befehlsparameter).
+fn adjust_json(content: &photocraft_doc::LayerContent) -> serde_json::Value {
+    use photocraft_doc::{Adjustment as A, LayerContent};
+    let LayerContent::Adjustment(a) = content else { return serde_json::Value::Null };
+    match a {
+        A::BrightnessContrast { brightness, contrast, .. } => serde_json::json!({"kind":"brightnessContrast","brightness":brightness,"contrast":contrast}),
+        A::HueSaturation { hue, saturation, lightness, .. } => serde_json::json!({"kind":"hueSaturation","hue":hue,"saturation":saturation,"lightness":lightness}),
+        A::Exposure { exposure, offset, gamma } => serde_json::json!({"kind":"exposure","exposure":exposure,"offset":offset,"gamma":gamma}),
+        A::Vibrance { vibrance, saturation, temperature, tint, .. } => serde_json::json!({"kind":"vibrance","vibrance":vibrance,"saturation":saturation,"temperature":temperature,"tint":tint}),
+        _ => serde_json::json!({"kind":"other"}),
+    }
+}
+
+/// Führt einen Abfragebefehl aus (z. B. `type.info`) und gibt dessen Ergebnis als JSON zurück, ohne neu zu zeichnen.
+pub fn query(session: &mut Session, id: &str, params: &str) -> Result<String, String> {
+    let params: serde_json::Value = if params.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(params).map_err(|e| e.to_string())? };
+    session.execute(id, params).map(|v| v.to_string()).map_err(|e| e.to_string())
 }
 
 /// Füllmethoden, die auch in PSD gespeichert werden können: `[[key, englischer Name], …]`.

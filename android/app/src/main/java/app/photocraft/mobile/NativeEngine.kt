@@ -32,6 +32,9 @@ object NativeEngine {
     /** Führt einen Engine-Befehl aus, zeichnet neu, gibt den neuen Zustand als JSON zurück. Blockiert. */
     external fun command(id: String, paramsJson: String): String
 
+    /** Abfrage ohne Neuzeichnen (z. B. `type.info`), Ergebnis als JSON. Blockiert. */
+    external fun query(id: String, paramsJson: String): String
+
     /** Füllmethoden als JSON: [[key, englischer Name], …]. */
     external fun blendModes(): String
 }

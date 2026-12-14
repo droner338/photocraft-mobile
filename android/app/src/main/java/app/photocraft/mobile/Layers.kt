@@ -47,9 +47,15 @@ data class LayerItem(
     val opacity: Int,
     val blend: String,
     val active: Boolean,
+    val hasMask: Boolean = false,
+    /** Werte einer Korrekturebene (`kind` + Parameter), sonst null. */
+    val adjust: JSONObject? = null,
 )
 
 data class DocInfo(
+    val width: Int = 0,
+    val height: Int = 0,
+    val resolution: Float = 72f,
     val layers: List<LayerItem> = emptyList(),
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
@@ -72,9 +78,11 @@ data class DocInfo(
                     opacity = l.getInt("opacity"),
                     blend = l.getString("blend"),
                     active = l.getBoolean("active"),
+                    hasMask = l.optBoolean("hasMask"),
+                    adjust = l.optJSONObject("adjust"),
                 )
             }
-            return DocInfo(layers, o.optBoolean("canUndo"), o.optBoolean("canRedo"), o.optLong("renderMs"))
+            return DocInfo(o.optInt("width"), o.optInt("height"), o.optDouble("resolution", 72.0).toFloat(), layers, o.optBoolean("canUndo"), o.optBoolean("canRedo"), o.optLong("renderMs"))
         }
     }
 }
@@ -128,9 +136,9 @@ private fun kindGerman(kind: String) = when (kind) {
     "Group" -> "Gruppe"
     "Adjustment" -> "Einstellung"
     "Fill" -> "Füllung"
-    "Text" -> "Text"
+    "Type" -> "Text"
     "Shape" -> "Form"
-    "Smart" -> "Smartobjekt"
+    "Smart Object" -> "Smartobjekt"
     else -> kind
 }
 
@@ -173,7 +181,7 @@ private fun LayerRow(l: LayerItem, onSelect: () -> Unit, onVisible: (Boolean) ->
         Column(Modifier.weight(1f)) {
             Text(l.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                "${kindGerman(l.kind)} · ${l.opacity} % · ${BlendModes.german(l.blend)}",
+                "${kindGerman(l.kind)}${if (l.hasMask) " + Maske" else ""} · ${l.opacity} % · ${BlendModes.german(l.blend)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
