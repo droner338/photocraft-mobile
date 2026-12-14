@@ -1,5 +1,10 @@
 package app.photocraft.mobile
 
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -256,7 +261,10 @@ fun PaintPanel(brush: BrushState, doc: DocInfo, maxSize: Float, run: (String, St
 // ---------------------------------------------------------------- Text
 
 /** Ergebnis des Text-Dialogs. [font] null = Standardschrift. */
-data class TextSpec(val text: String, val sizePx: Float, val color: Color, val font: String?, val opacity: Float)
+data class TextSpec(
+    val text: String, val sizePx: Float, val color: Color, val font: String?, val opacity: Float,
+    val bold: Boolean = false, val italic: Boolean = false, val underline: Boolean = false, val strike: Boolean = false,
+)
 
 /** Eingabe für neuen oder geänderten Text. Größe in Bildpixeln. */
 @Composable
@@ -274,6 +282,10 @@ fun TextDialog(
     var color by remember { mutableStateOf(initial.color) }
     var font by remember { mutableStateOf(initial.font) }
     var opacity by remember { mutableFloatStateOf(initial.opacity * 100f) }
+    var bold by remember { mutableStateOf(initial.bold) }
+    var italic by remember { mutableStateOf(initial.italic) }
+    var underline by remember { mutableStateOf(initial.underline) }
+    var strike by remember { mutableStateOf(initial.strike) }
     var families by remember { mutableStateOf<List<FontChoice>>(emptyList()) }
     var menu by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf("") }
@@ -305,7 +317,12 @@ fun TextDialog(
                 val tf = families.firstOrNull { it.name == font }?.typeface
                 OutlinedTextField(
                     value = text, onValueChange = { text = it }, label = { Text("Text") }, modifier = Modifier.fillMaxWidth(),
-                    textStyle = LocalTextStyle.current.copy(fontFamily = tf?.let { FontFamily(it) }),
+                    textStyle = LocalTextStyle.current.copy(
+                        fontFamily = tf?.let { FontFamily(it) },
+                        fontWeight = if (bold) FontWeight.Bold else null,
+                        fontStyle = if (italic) FontStyle.Italic else null,
+                        textDecoration = TextDecoration.combine(listOfNotNull(TextDecoration.Underline.takeIf { underline }, TextDecoration.LineThrough.takeIf { strike })),
+                    ),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Schrift", Modifier.width(104.dp), style = MaterialTheme.typography.bodyMedium)
@@ -328,13 +345,22 @@ fun TextDialog(
                         }
                     }
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    @Composable
+                    fun StyleChip(on: Boolean, label: String, desc: String, style: androidx.compose.ui.text.TextStyle, toggle: () -> Unit) =
+                        FilterChip(selected = on, onClick = toggle, label = { Text(label, style = style) }, modifier = Modifier.semantics { contentDescription = desc })
+                    StyleChip(bold, "F", "Fett", LocalTextStyle.current.copy(fontWeight = FontWeight.Bold)) { bold = !bold }
+                    StyleChip(italic, "K", "Kursiv", LocalTextStyle.current.copy(fontStyle = FontStyle.Italic)) { italic = !italic }
+                    StyleChip(underline, "U", "Unterstrichen", LocalTextStyle.current.copy(textDecoration = TextDecoration.Underline)) { underline = !underline }
+                    StyleChip(strike, "S", "Durchgestrichen", LocalTextStyle.current.copy(textDecoration = TextDecoration.LineThrough)) { strike = !strike }
+                }
                 if (note.isNotEmpty()) Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 LabeledSlider("Größe", size, 8f..maxSize, { "${it.roundToInt()} px" }, onChange = { size = it }) { size = it }
                 LabeledSlider("Deckkraft", opacity, 1f..100f, { "${it.roundToInt()} %" }, onChange = { opacity = it }) { opacity = it }
                 ColorRow(color) { color = it }
             }
         },
-        confirmButton = { TextButton(onClick = { onOk(TextSpec(text, size, color, font, opacity / 100f)) }, enabled = text.isNotBlank()) { Text("OK") } },
+        confirmButton = { TextButton(onClick = { onOk(TextSpec(text, size, color, font, opacity / 100f, bold, italic, underline, strike)) }, enabled = text.isNotBlank()) { Text("OK") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
     )
 }

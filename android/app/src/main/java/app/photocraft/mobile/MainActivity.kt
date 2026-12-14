@@ -326,7 +326,8 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 val layer = d.layers.firstOrNull { it.id == id } ?: return@launch
                 val info = JSONObject(withContext(Dispatchers.Default) { NativeEngine.query("type.info", """{"layer":$id}""") })
                 val pt = findNumber(info, "size_pt") ?: 48f
-                textEdit = id to TextSpec(info.optString("text"), pt * d.resolution / 72f, lastText.color, findString(info, "font_family"), layer.opacity / 100f)
+                textEdit = id to TextSpec(info.optString("text"), pt * d.resolution / 72f, lastText.color, findString(info, "font_family"), layer.opacity / 100f,
+                    findBool(info, "faux_bold"), findBool(info, "faux_italic"), findBool(info, "underline"), findBool(info, "strikethrough"))
             } catch (t: Throwable) {
                 lastAction = "Fehler: ${t.message ?: t}"
             }
@@ -628,6 +629,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             fun runs(t: TextSpec): String {
                 val r = JSONObject().put("start", 0).put("end", t.text.length).put("size", (t.sizePx * 72f / d.resolution).toDouble()).put("color", t.color.hex())
                 t.font?.let { r.put("font", it) }
+                r.put("fauxBold", t.bold).put("fauxItalic", t.italic).put("underline", t.underline).put("strikethrough", t.strike)
                 return r.toString()
             }
             textAt?.let { at ->
@@ -672,6 +674,12 @@ private fun findNumber(o: Any?, key: String): Float? = when (o) {
 }
 
 /** Erster nicht leerer Text unter [key] in `type.info` (z. B. `font_family`). */
+private fun findBool(o: Any?, key: String): Boolean = when (o) {
+    is JSONObject -> (o.opt(key) as? Boolean) ?: o.keys().asSequence().any { findBool(o.opt(it), key) }
+    is JSONArray -> (0 until o.length()).any { findBool(o.opt(it), key) }
+    else -> false
+}
+
 private fun findString(o: Any?, key: String): String? = when (o) {
     is JSONObject -> (o.opt(key) as? String)?.ifBlank { null } ?: o.keys().asSequence().firstNotNullOfOrNull { findString(o.opt(it), key) }
     is JSONArray -> (0 until o.length()).firstNotNullOfOrNull { findString(o.opt(it), key) }
