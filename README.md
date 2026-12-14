@@ -17,10 +17,12 @@ Die SHA-256-Prüfsumme jeder APK steht in den Release-Notizen.
 
 ## Funktionen
 
+- Helles Design; Start mit eigener Galerie: Ordner und Favoriten wählen, Foto antippen
 - Öffnen: JPG, PNG, WebP, PSD (mit Ebenen), auch über „Öffnen mit“/„Teilen an“
 - Ebenen: anlegen, löschen, anordnen, Sichtbarkeit, Deckkraft, Füllmethode
 - Bild: Freistellen, 90°/180° drehen, gerade richten, spiegeln, verkleinern
-- Korrekturebenen: Helligkeit/Kontrast, Farbton/Sättigung, Belichtung, Dynamik
+- Filter: Helligkeit/Kontrast, Farbe, Wärme, Belichtung, Schwarzweiß (als Korrekturebenen), Weichzeichnen, Körnung
+- Einfügen: Bild oder Logo (auch PNG mit Transparenz) als Ebene, mit dem Finger verschieben, drehen, vergrößern
 - Pinsel und Radierer mit S-Pen-Druck, Ebenenmasken
 - Textebenen mit eigenen Schriften (TTF/OTF laden) (auch als ZIP), Deckkraft, Fett/Kursiv/Unterstrichen/Durchgestrichen; Text mit dem Finger verschieben, mit zwei Fingern drehen und vergrößern
 - Rückgängig/Wiederholen
