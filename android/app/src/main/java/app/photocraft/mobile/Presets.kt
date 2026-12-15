@@ -220,7 +220,8 @@ fun filterSteps(p: Preset, doc: DocInfo, strength: Float = 100f): JSONArray = st
         fun params() = JSONObject().apply { if (old != null) put("layer", old.id) }
         if (old == null) add(newAdjust(kind))
         val values = a.getJSONObject("params")
-        if (values.length() > 0) add(step("layer.setAdjustment", params().apply { values.keys().forEach { put(it, values.get(it)) } }))
+        // Beim Schieben der Stärke bleibt selbst Nachgestelltes (etwa Kontrast neben Helligkeit) stehen.
+        if (values.length() > 0 && !(same && old != null)) add(step("layer.setAdjustment", params().apply { values.keys().forEach { put(it, values.get(it)) } }))
         val props = params().put("opacity", a.getInt("opacity") * strength / 10000.0).put("visible", true)
         if (look == null && i == 0) props.put("name", (old?.name ?: adjustName(kind)) + mark)
         add(step("layer.setProps", props))
