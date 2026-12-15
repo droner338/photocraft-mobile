@@ -17,9 +17,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyHorizontalGrid
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -59,6 +58,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -217,7 +217,7 @@ fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook)
         }
         // Feste Höhe, damit das Bild beim Wechseln möglichst nicht springt.
         Column(
-            Modifier.fillMaxWidth().height(if (tab == TextTab.Shadow) 236.dp else 148.dp).padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().height(if (tab == TextTab.Shadow || tab == TextTab.Font) 236.dp else 148.dp).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             when (tab) {
@@ -299,14 +299,14 @@ private fun FontGrid(current: String?, onPick: (String) -> Unit) {
     fun FontCard(label: String, on: Boolean, family: FontFamily?, onClick: () -> Unit) {
         val color = if (on) MaterialTheme.colorScheme.primary else Color.Transparent
         Box(
-            Modifier.fillMaxSize().clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainer)
+            Modifier.fillMaxWidth().height(52.dp).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainer)
                 .border(2.dp, color, MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(horizontal = 14.dp),
             contentAlignment = Alignment.Center,
-        ) { Text(label, Modifier.widthIn(max = 180.dp), maxLines = 1, fontFamily = family, fontSize = 17.sp) }
+        ) { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontFamily = family, fontSize = 17.sp) }
     }
     if (note.isNotEmpty()) Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    LazyHorizontalGrid(
-        rows = GridCells.Fixed(2), modifier = Modifier.fillMaxWidth().height(116.dp),
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(2), modifier = Modifier.fillMaxSize(),
         horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item { FontCard("+ Schrift laden", false, null) { pickFont.launch(arrayOf("*/*")) } }
