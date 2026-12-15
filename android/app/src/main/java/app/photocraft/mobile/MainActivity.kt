@@ -26,6 +26,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,8 +41,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.lightColorScheme
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
@@ -1016,7 +1015,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         onSave = { presetSave = type to source }, onPick = { applyPreset(it) }, onEdit = { presetEdit = it }, onDone = { presets = null },
                     )
                 }
-                else -> ToolRow {
+                else -> ToolRow(columns = when (tab) { Tab.Filter -> 4; Tab.Text -> 2; else -> 3 }) {
                     when (tab) {
                         Tab.Filter -> {
                             ToolItem(Icons.Outlined.Bookmarks, "Vorlagen") { presets = PresetType.Filter }
@@ -1138,20 +1137,20 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     }
 }
 
-/** Waagerechte Werkzeugreihe ohne Kästen. */
+/** Werkzeuge ohne Kästen, in Reihen zu [columns] Stück: alles ist ohne seitliches Scrollen zu sehen. */
 @Composable
-private fun ToolRow(content: @Composable RowScope.() -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        content = content,
+private fun ToolRow(columns: Int, content: @Composable RowScope.() -> Unit) {
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+        maxItemsInEachRow = columns,
+        content = { content() },
     )
 }
 
 @Composable
-private fun ToolItem(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun RowScope.ToolItem(icon: ImageVector, label: String, onClick: () -> Unit) {
     Column(
-        Modifier.clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 8.dp).widthIn(min = 56.dp),
+        Modifier.weight(1f).clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Icon(icon, null, Modifier.size(28.dp))
@@ -1161,7 +1160,7 @@ private fun ToolItem(icon: ImageVector, label: String, onClick: () -> Unit) {
 
 @Composable
 private fun ToolHint(text: String) {
-    Text(text, Modifier.widthIn(max = 260.dp).padding(start = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(text, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 /** Häufige Engine-Meldungen auf Deutsch; unbekannte bleiben, wie sie sind. */

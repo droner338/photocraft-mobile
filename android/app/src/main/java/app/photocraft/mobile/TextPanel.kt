@@ -7,10 +7,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkAdd
@@ -193,7 +192,7 @@ fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook)
 
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
+            FlowRow(Modifier.weight(1f), maxItemsInEachRow = 3) {
                 TextTab.entries.forEach { t ->
                     val used = when (t) {
                         TextTab.Stroke -> v.stroke != null
@@ -203,11 +202,11 @@ fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook)
                         else -> false
                     }
                     Column(
-                        Modifier.clip(MaterialTheme.shapes.small).clickable { tab = t }.padding(horizontal = 9.dp, vertical = 8.dp),
+                        Modifier.weight(1f).clip(MaterialTheme.shapes.small).clickable { tab = t }.padding(top = 8.dp, bottom = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
-                            t.label, fontSize = 13.sp, fontWeight = if (t == tab) FontWeight.Bold else FontWeight.Medium,
+                            t.label, maxLines = 1, fontSize = 13.sp, fontWeight = if (t == tab) FontWeight.Bold else FontWeight.Medium,
                             color = if (t == tab) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Box(Modifier.padding(top = 2.dp).size(5.dp).background(if (used) MaterialTheme.colorScheme.primary else Color.Transparent, CircleShape))
@@ -219,7 +218,7 @@ fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook)
         }
         // Feste Höhe, damit das Bild beim Wechseln möglichst nicht springt.
         Column(
-            Modifier.fillMaxWidth().height(if (tab == TextTab.Shadow || tab == TextTab.Font) 236.dp else 148.dp).padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().height(when (tab) { TextTab.Shadow -> 284.dp; TextTab.Font -> 236.dp; else -> 188.dp }).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             when (tab) {

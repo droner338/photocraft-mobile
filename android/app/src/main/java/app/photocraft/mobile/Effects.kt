@@ -1,14 +1,13 @@
 package app.photocraft.mobile
 
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.CircularProgressIndicator
@@ -168,11 +167,11 @@ fun EffectPanel(title: String, kinds: List<EffectKind>, state: EffectState, doc:
             }) { state.set(s, it) }
         }
         if (kinds.size > 1) {
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
+            FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = 4) {
                 kinds.forEach { k ->
                     val tint = if (k === state.kind) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     Column(
-                        Modifier.clip(MaterialTheme.shapes.medium).clickable(enabled = !live.busy) { state.kind = k }.padding(horizontal = 10.dp, vertical = 8.dp).widthIn(min = 56.dp),
+                        Modifier.weight(1f).clip(MaterialTheme.shapes.medium).clickable(enabled = !live.busy) { state.kind = k }.padding(vertical = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Icon(k.icon, null, Modifier.size(26.dp), tint = tint)

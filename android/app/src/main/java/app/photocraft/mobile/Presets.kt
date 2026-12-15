@@ -4,15 +4,17 @@ import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material3.AlertDialog
@@ -254,24 +256,28 @@ fun PresetPanel(type: PresetType, selected: String?, enabled: Boolean, canSave: 
             Text(type.title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
             TextButton(onClick = onDone) { Text("Fertig") }
         }
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 6.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-            @Composable
-            fun Card(on: Boolean, active: Boolean, onClick: () -> Unit, onLong: (() -> Unit)?, content: @Composable () -> Unit) = Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = if (on) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                border = if (on) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
-                modifier = Modifier.clip(MaterialTheme.shapes.medium).combinedClickable(enabled = active, onLongClick = onLong, onClick = onClick),
-            ) { Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) { content() } }
+        @Composable
+        fun Card(on: Boolean, active: Boolean, onClick: () -> Unit, onLong: (() -> Unit)?, content: @Composable () -> Unit) = Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = if (on) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+            border = if (on) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+            modifier = Modifier.clip(MaterialTheme.shapes.medium).combinedClickable(enabled = active, onLongClick = onLong, onClick = onClick),
+        ) { Row(Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp), Arrangement.Center, Alignment.CenterVertically) { content() } }
 
-            Card(false, canSave && enabled, onSave, null) {
-                val c = MaterialTheme.colorScheme.primary.copy(alpha = if (canSave) 1f else 0.4f)
-                Icon(Icons.Outlined.Add, null, Modifier.size(20.dp), tint = c)
-                Text("Speichern", Modifier.padding(start = 6.dp), color = c, fontWeight = FontWeight.Medium)
-            }
-            list.forEach { p ->
-                Card(p.id == selected, enabled, { onPick(p) }, { onEdit(p) }) {
-                    Text(p.name, Modifier.widthIn(max = 180.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // Wächst bis zur vierten Reihe (angeschnitten, damit man sieht, dass es weitergeht), danach senkrecht scrollen.
+        LazyVerticalGrid(
+            GridCells.Fixed(2), Modifier.fillMaxWidth().heightIn(max = 196.dp).padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item {
+                Card(false, canSave && enabled, onSave, null) {
+                    val c = MaterialTheme.colorScheme.primary.copy(alpha = if (canSave) 1f else 0.4f)
+                    Icon(Icons.Outlined.Add, null, Modifier.size(20.dp), tint = c)
+                    Text("Speichern", Modifier.padding(start = 6.dp), color = c, fontWeight = FontWeight.Medium)
                 }
+            }
+            items(list, key = { it.id }) { p ->
+                Card(p.id == selected, enabled, { onPick(p) }, { onEdit(p) }) { Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
         Text(

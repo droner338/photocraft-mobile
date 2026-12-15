@@ -26,14 +26,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -93,7 +92,7 @@ fun ColorRow(selected: Color?, onNone: (() -> Unit)? = null, onPick: (Color) -> 
     var picker by remember { mutableStateOf(false) }
     val primary = MaterialTheme.colorScheme.primary
     fun ring(on: Boolean) = Modifier.size(34.dp).border(if (on) 3.dp else 1.dp, if (on) primary else Color(0x33000000), CircleShape).padding(if (on) 5.dp else 3.dp).clip(CircleShape)
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (onNone != null) {
             Box(ring(selected == null).clickable(onClick = onNone), contentAlignment = Alignment.Center) { Icon(Icons.Outlined.Block, "Aus", Modifier.size(22.dp)) }
         }
@@ -321,7 +320,7 @@ fun PaintPanel(brush: BrushState, doc: DocInfo, maxSize: Float, run: (String, St
     Column(
         Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, MaterialTheme.shapes.medium).padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
-        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically) {
             FilterChip(selected = !brush.eraser, onClick = { brush.eraser = false }, label = { Text(if (mask) "Verbergen" else "Pinsel") })
             FilterChip(selected = brush.eraser, onClick = { brush.eraser = true }, label = { Text(if (mask) "Aufdecken" else "Radierer") })
             Text("·")
@@ -337,10 +336,10 @@ fun PaintPanel(brush: BrushState, doc: DocInfo, maxSize: Float, run: (String, St
             LabeledSlider("Deckkraft", brush.opacity * 100f, 1f..100f, { "${it.roundToInt()} %" }, onChange = { brush.opacity = it / 100f }) { brush.opacity = it / 100f }
             LabeledSlider("Härte", brush.hardness * 100f, 0f..100f, { "${it.roundToInt()} %" }, onChange = { brush.hardness = it / 100f }) { brush.hardness = it / 100f }
         }
+        if (!mask && !brush.eraser) ColorRow(brush.color) { brush.color = it }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) {
-                if (!mask && !brush.eraser) ColorRow(brush.color) { brush.color = it }
-                else Text(active?.name ?: "", maxLines = 1, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (mask || brush.eraser) Text(active?.name ?: "", maxLines = 1, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             TextButton(onClick = { more = !more }) { Text(if (more) "Weniger" else "Mehr") }
             TextButton(onClick = onDone) { Text("Fertig") }
