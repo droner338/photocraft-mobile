@@ -5,6 +5,7 @@
 
 pub mod engine;
 pub mod live;
+pub mod looks;
 
 /// Schreibt Panics (auch aus dem Render-Thread) ins Android-Log, Tag „PhotoCraft“.
 #[cfg(target_os = "android")]
@@ -37,12 +38,17 @@ pub fn decode_to_argb(name: &str, bytes: &[u8]) -> Result<Vec<i32>, String> {
     let mut out = Vec::with_capacity(2 + img.rgba.len() / 4);
     out.push(img.width as i32);
     out.push(img.height as i32);
-    out.extend(img.rgba.chunks_exact(4).map(|p| {
+    out.extend(argb(&img));
+    Ok(out)
+}
+
+/// Bildpunkte als ARGB, nicht vormultipliziert.
+fn argb(img: &engine::Image) -> impl Iterator<Item = i32> {
+    img.rgba.chunks_exact(4).map(|p| {
         let a = u32::from(p[3]);
         let un = |c: u8| if a == 0 { 0 } else { ((u32::from(c) * 255 + a / 2) / a).min(255) };
         ((a << 24) | (un(p[0]) << 16) | (un(p[1]) << 8) | un(p[2])) as i32
-    }));
-    Ok(out)
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -91,6 +97,7 @@ mod jni_api {
         let start = Instant::now();
         let result = engine::run(move |s| {
             LIVE.with_borrow_mut(|l| *l = None);
+            THUMB.with_borrow_mut(|l| *l = None);
             engine::open_and_render(s, &name, &bytes)
         }).and_then(|r| r);
         match result {
@@ -172,6 +179,7 @@ mod jni_api {
             let start = Instant::now();
             let redraw = engine::command(s, &id, &params)?;
             if s.active().is_none() {
+                THUMB.with_borrow_mut(|l| *l = None);
                 LIVE.with_borrow_mut(|l| *l = None); // Dokument geschlossen: Speicher freigeben
             }
             let ms = start.elapsed().as_millis();
@@ -198,6 +206,8 @@ mod jni_api {
     thread_local! {
         /// Verkleinerte Kopie für die Live-Vorschau; lebt nur auf dem Engine-Thread.
         static LIVE: std::cell::RefCell<Option<crate::live::Live>> = const { std::cell::RefCell::new(None) };
+        /// Winzige Kopie für die Kacheln der Filterauswahl.
+        static THUMB: std::cell::RefCell<Option<crate::live::Live>> = const { std::cell::RefCell::new(None) };
     }
 
     /// Zeigt das Ergebnis der Schritte (JSON, siehe `live`), ohne das Dokument zu ändern.
@@ -207,6 +217,30 @@ mod jni_api {
         match engine::run(move |s| LIVE.with_borrow_mut(|l| crate::live::preview(s, l, &steps))).and_then(|r| r) {
             Ok(img) => render::send(Cmd::Preview(Some(img))),
             Err(e) => throw(&mut env, &e),
+        }
+    }
+
+    /// Kleines Bild vom Ergebnis der Schritte: `[breite, höhe, argb…]`.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_thumb(mut env: JNIEnv, _c: JClass, steps: JString, side: jint) -> jintArray {
+        let steps = string(&mut env, &steps);
+        let result = engine::run(move |s| THUMB.with_borrow_mut(|l| crate::live::thumb(s, l, &steps, side.clamp(16, 512) as u32))).and_then(|r| r);
+        let data = result.map(|img| {
+            let mut out = vec![img.width as i32, img.height as i32];
+            // Android-Bitmaps erwarten über `createBitmap(int[])` nicht vormultiplizierte Werte.
+            out.extend(crate::argb(&img));
+            out
+        });
+        match data.and_then(|d| {
+            let arr = env.new_int_array(d.len() as i32).map_err(|e| e.to_string())?;
+            env.set_int_array_region(&arr, 0, &d).map_err(|e| e.to_string())?;
+            Ok(arr.into_raw())
+        }) {
+            Ok(arr) => arr,
+            Err(e) => {
+                throw(&mut env, &e);
+                std::ptr::null_mut()
+            }
         }
     }
 

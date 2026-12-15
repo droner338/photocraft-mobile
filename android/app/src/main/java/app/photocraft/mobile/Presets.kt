@@ -34,7 +34,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -125,44 +124,46 @@ object PresetStore {
 
 // ---------------------------------------------------------------- Filter
 
-/** Ein übernommener Blur oder Körnung. [past]: Stelle im Verlauf, ab der er im Bild steckt. */
-data class AppliedEffect(val past: Int, val effect: JSONObject)
-
 /** Baustein einer Filter-Vorlage, zum An- und Abwählen beim Speichern. */
-class FilterPart(val label: String, val adjust: JSONObject? = null, val effect: JSONObject? = null)
+class FilterPart(val label: String, val look: JSONObject? = null, val adjust: JSONObject? = null, val effect: JSONObject? = null)
 
 /** Alles, was gerade am Bild eingestellt ist und sich als Vorlage merken lässt. */
-fun filterParts(doc: DocInfo, effects: List<AppliedEffect>): List<FilterPart> =
-    effects.filter { it.past <= doc.past }.map { FilterPart(it.effect.getString("kind"), effect = it.effect) } +
-        FILTER_ITEMS.mapNotNull { item ->
-            val l = (if (item.kind == null) null else adjustLayer(item, doc))?.takeIf { it.visible } ?: return@mapNotNull null
-            val params = JSONObject(l.adjust.toString()).apply { remove("kind") }
-            doc.layers.indexOf(l) to FilterPart(item.german, adjust = JSONObject().put("kind", item.kind).put("params", params).put("opacity", l.opacity))
-        }.sortedByDescending { it.first }.map { it.second } // unterste Ebene zuerst
+fun filterParts(doc: DocInfo): List<FilterPart> = buildList {
+    currentLook(doc)?.let { add(FilterPart("Look ${it.german}", look = JSONObject().put("id", it.id).put("opacity", lookLayer(doc)!!.opacity))) }
+    recipe(doc).forEach { add(FilterPart(it.getString("kind"), effect = it)) }
+    ADJUST_KINDS.mapNotNull { kind ->
+        val l = adjustLayer(kind, doc)?.takeIf { it.visible } ?: return@mapNotNull null
+        val params = JSONObject(l.adjust.toString()).apply { remove("kind") }
+        doc.layers.indexOf(l) to FilterPart(adjustName(kind), adjust = JSONObject().put("kind", kind).put("params", params).put("opacity", l.opacity))
+    }.sortedByDescending { it.first }.forEach { add(it.second) } // unterste Ebene zuerst
+}
 
 fun filterData(parts: List<FilterPart>): JSONObject = JSONObject()
     .put("adjust", JSONArray(parts.mapNotNull { it.adjust }))
     .put("effects", JSONArray(parts.mapNotNull { it.effect }))
+    .apply { parts.firstNotNullOfOrNull { it.look }?.let { put("look", it) } }
 
 private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).map { getJSONObject(it) }
 
-fun presetEffects(p: Preset) = p.data.optJSONArray("effects").objects()
-
-/** Blur und Körnung aufs Foto, Farbfilter direkt darüber, also unter Texte und Logos. Gleiche Farbfilter werden ersetzt. */
+/** Effekte und Look wie in der Vorlage, Korrekturen gleicher Art werden ersetzt. Texte und Logos bleiben unberührt. */
 fun filterSteps(p: Preset, doc: DocInfo): JSONArray = steps(*buildList {
-    val photo = photoLayer(doc) ?: error("Es gibt kein sichtbares Bild, auf das der Filter wirken kann.")
-    add(step("layer.select", JSONObject().put("layer", photo.id)))
-    presetEffects(p).forEach { addAll(effectSteps(it, doc)) }
+    deleteLook(doc)?.let { add(it) }
+    addAll(fxSteps(doc, p.data.optJSONArray("effects").objects()))
     p.data.optJSONArray("adjust").objects().forEach { a ->
-        val item = FILTER_ITEMS.firstOrNull { it.kind == a.getString("kind") } ?: return@forEach
-        val old = adjustLayer(item, doc)
+        val kind = a.getString("kind")
+        val old = adjustLayer(kind, doc)
         fun params() = JSONObject().apply { if (old != null) put("layer", old.id) }
-        if (old == null) add(step("layer.newAdjustmentLayer.${item.kind}", JSONObject().put("name", item.german)))
+        if (old == null) add(newAdjust(kind))
         val values = a.getJSONObject("params")
         if (values.length() > 0) add(step("layer.setAdjustment", params().apply { values.keys().forEach { put(it, values.get(it)) } }))
         add(step("layer.setProps", params().put("opacity", a.getInt("opacity") / 100.0).put("visible", true)))
     }
-    doc.active?.let { add(step("layer.select", JSONObject().put("layer", it.id))) }
+    p.data.optJSONObject("look")?.let { l ->
+        val look = LOOKS.firstOrNull { it.id == l.getString("id") } ?: return@let
+        topAdjust(doc)?.let { add(step("layer.select", JSONObject().put("layer", it.id))) }
+        addAll(newLook(look, l.getInt("opacity")))
+    }
+    restoreActive(doc)?.let { add(it) }
 }.toTypedArray())
 
 // ---------------------------------------------------------------- Text und Logo
@@ -201,7 +202,8 @@ fun textData(l: LayerItem, doc: DocInfo): JSONObject {
     return JSONObject().put("style", t).put("size", em / doc.side()).put("opacity", l.opacity).put("fx", fx).put("place", placeData(l, doc))
 }
 
-private fun selectTop(doc: DocInfo) = doc.layers.firstOrNull()?.let { step("layer.select", JSONObject().put("layer", it.id)) }
+/** Neues kommt immer ganz nach oben, über Filter und Effekte. */
+fun selectTop(doc: DocInfo) = doc.layers.firstOrNull()?.let { step("layer.select", JSONObject().put("layer", it.id)) }
 
 fun textSteps(p: Preset, doc: DocInfo): JSONArray {
     val t = p.data.getJSONObject("style")
@@ -338,6 +340,3 @@ fun EditPresetDialog(p: Preset, onDismiss: () -> Unit, onRename: (String) -> Uni
         },
     )
 }
-
-/** Mitte eines gemerkten Effekts. */
-fun effectCenter(e: JSONObject) = Offset(e.optDouble("x", 0.5).toFloat(), e.optDouble("y", 0.5).toFloat())

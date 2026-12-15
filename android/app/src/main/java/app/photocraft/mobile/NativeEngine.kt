@@ -35,6 +35,9 @@ object NativeEngine {
     /** Zeigt das Ergebnis der Schritte (JSON-Liste, siehe LiveEdit) als Vorschau, ohne das Dokument zu ändern. Blockiert. */
     external fun preview(stepsJson: String)
 
+    /** Kleines Bild (längste Seite [side]) vom Ergebnis der Schritte: `[breite, höhe, argb…]`. Blockiert. */
+    external fun thumb(stepsJson: String, side: Int): IntArray
+
     external fun clearPreview()
 
     /** Führt die Schritte als einen Rückgängig-Schritt aus; Ergebnis wie [command]. Blockiert. */

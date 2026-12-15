@@ -45,7 +45,7 @@ fn scale_keys(v: &mut Value, keys: &[&str], k: f64) {
 }
 
 impl Live {
-    fn build(main: &Session) -> Result<Self, String> {
+    fn build(main: &Session, max_side: u32) -> Result<Self, String> {
         let st = main.active().ok_or("Kein Dokument geöffnet")?;
         let (source, active) = (st.doc.clone(), st.active_layer());
         let fresh = |doc: Document| {
@@ -59,8 +59,8 @@ impl Live {
         let mut session = fresh(doc);
         let side = w.max(h).max(1);
         let mut scale = 1.0;
-        if side > MAX_SIDE {
-            scale = f64::from(MAX_SIDE) / f64::from(side);
+        if side > max_side {
+            scale = f64::from(max_side) / f64::from(side);
             let params = serde_json::json!({
                 "width": (f64::from(w) * scale).round().max(1.0),
                 "height": (f64::from(h) * scale).round().max(1.0),
@@ -163,6 +163,16 @@ fn run_steps(s: &mut Session, steps: Vec<Value>, scale: Option<f64>, key: Option
         if let (Some(key), Some(m)) = (key, params.as_object_mut()) {
             m.entry("coalesce").or_insert_with(|| key.into());
         }
+        let id = if id == "app.look" {
+            // Fertiger Look (siehe `looks`) als Korrekturebene über der gewählten Ebene.
+            let look = params["look"].as_str().and_then(crate::looks::find).ok_or("Diesen Look gibt es nicht")?;
+            params.as_object_mut().map(|m| m.remove("look"));
+            params["data"] = look.cube().into();
+            params["fileName"] = format!("{}.cube", look.id).into();
+            "layer.newAdjustmentLayer.colorLookup".to_string()
+        } else {
+            id
+        };
         s.execute(&id, params).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -173,7 +183,17 @@ pub fn preview(main: &Session, live: &mut Option<Live>, steps: &str) -> Result<I
     let steps = parse(steps)?;
     if !live.as_ref().is_some_and(|l| l.fits(main)) {
         *live = None;
-        *live = Some(Live::build(main)?);
+        *live = Some(Live::build(main, MAX_SIDE)?);
+    }
+    live.as_mut().ok_or("Vorschau fehlt")?.render(steps)
+}
+
+/// Kleines Bild vom Ergebnis der `steps`, für die Kacheln der Filterauswahl.
+pub fn thumb(main: &Session, live: &mut Option<Live>, steps: &str, side: u32) -> Result<Image, String> {
+    let steps = parse(steps)?;
+    if !live.as_ref().is_some_and(|l| l.fits(main)) {
+        *live = None;
+        *live = Some(Live::build(main, side)?);
     }
     live.as_mut().ok_or("Vorschau fehlt")?.render(steps)
 }

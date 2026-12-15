@@ -84,6 +84,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
@@ -253,7 +254,7 @@ private const val HOLD_MS = 280L
 private val CANVAS_BG = Color(0xFFF4F2F4)
 
 /** Reiter unten im Editor. */
-private enum class Tab(val label: String) { Filter("FILTER"), Text("TEXT"), Insert("EINFÜGEN"), Image("BILD") }
+private enum class Tab(val label: String) { Filter("FILTER"), Effect("EFFEKT"), Text("TEXT"), Insert("EINFÜGEN"), Image("BILD") }
 
 /** Helles Farbschema mit Rosa als Akzent. */
 private val PhotoCraftColors = lightColorScheme(
@@ -295,7 +296,6 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         var lastAction by remember { mutableStateOf("") }
     var tool by remember { mutableStateOf(Tool.View) }
     var tab by remember { mutableStateOf(Tab.Filter) }
-    var filterItem by remember { mutableStateOf<FilterItem?>(null) }
     val brush = remember { BrushState() }
     // Laufender Strich: Bildschirmpunkte für die Vorschau, Bildpunkte mit Druck für die Engine.
     val preview = remember { mutableStateListOf<Offset>() }
@@ -310,17 +310,20 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     var presets by remember { mutableStateOf<PresetType?>(null) }
     var presetSave by remember { mutableStateOf<Pair<PresetType, LayerItem?>?>(null) }
     var presetEdit by remember { mutableStateOf<Preset?>(null) }
-    val applied = remember { mutableStateListOf<AppliedEffect>() }
     var lastPreset by remember { mutableStateOf<Pair<String, Int>?>(null) } // Vorlage und Stelle im Verlauf
     var swapping by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { PresetStore.load(context) }
+    LaunchedEffect(Unit) { PresetStore.load(context); Favorites.load(context) }
+    // Kacheln der Filterauswahl und der kurz eingeblendete Name des gewählten Looks.
+    var opened by remember { mutableIntStateOf(0) }
+    var shape by remember { mutableIntStateOf(0) }
+    val thumbs = remember { mutableStateMapOf<String, androidx.compose.ui.graphics.ImageBitmap>() }
+    var banner by remember { mutableStateOf<Look?>(null) }
     var showExport by remember { mutableStateOf(false) }
     var bigFile by remember { mutableStateOf<Pair<Uri, Long>?>(null) }
 
     fun adopt(info: DocInfo) {
         doc = info
         // Rückgängig gemacht: zählt nicht mehr als angewendet.
-        applied.removeAll { it.past > info.past }
         if ((lastPreset?.second ?: 0) > info.past) lastPreset = null
         if (info.width.toFloat() != view.imageW || info.height.toFloat() != view.imageH) {
             view.imageW = info.width.toFloat()
@@ -342,32 +345,25 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             then()
         }
     }
-    val run: (String, String) -> Unit = { id, params -> runThen(id, params) {} }
+    val run: (String, String) -> Unit = { id, params ->
+        // Drehen, Spiegeln, Zuschneiden, Größe: die Kacheln zeigen sonst noch das alte Bild.
+        runThen(id, params) { if (id.startsWith("image.") || id == "edit.undo" || id == "edit.redo") shape++ }
+    }
 
     // Live-Vorschau für Farbkorrekturen, Blur und Text.
     val live = remember {
         LiveEdit(scope, onState = { adopt(it) }) { preview.clear(); lastAction = "Fehler: ${germanError(it.message ?: it.toString())}" }
     }
 
-    /** Offenes Filter-Bedienfeld schließen; ein nicht übernommener Effekt verschwindet wieder. */
-    fun closeFilter() {
-        if (filterItem?.kind == null) live.cancel()
-        filterItem = null
-    }
-
-    /** Filter-Vorlage anwenden. Direkt danach eine andere antippen tauscht sie aus, dieselbe noch einmal nimmt sie weg. */
-    fun applyFilter(p: Preset) {
+    /** [steps] anwenden; kam gerade erst eine Vorlage dazu, wird sie vorher zurückgenommen statt ergänzt. */
+    fun swapFilter(steps: ((DocInfo) -> org.json.JSONArray)?, then: () -> Unit = {}) {
         if (live.busy || swapping) return
         val last = lastPreset?.takeIf { it.second == doc?.past }
         swapping = true
         scope.launch {
             try {
                 if (last != null) adopt(DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.command("edit.undo", "{}") }))
-                if (last?.first != p.id) live.commit({ filterSteps(p, doc!!) }) {
-                    val past = doc?.past ?: 0
-                    presetEffects(p).forEach { applied += AppliedEffect(past, it) }
-                    lastPreset = p.id to past
-                }
+                if (steps != null) live.commit({ steps(doc!!) }, then)
             } catch (t: Throwable) {
                 lastAction = "Fehler: ${germanError(t.message ?: t.toString())}"
             }
@@ -375,10 +371,32 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         }
     }
 
+    /** Vorlage anwenden; dieselbe noch einmal antippen nimmt sie wieder weg. */
+    fun applyFilter(p: Preset) {
+        if (lastPreset?.let { it.first == p.id && it.second == doc?.past } == true) swapFilter(null)
+        else swapFilter({ filterSteps(p, it) }) { lastPreset = p.id to (doc?.past ?: 0) }
+    }
+
+    fun applyLook(look: Look?) {
+        val d = doc ?: return
+        val preset = lastPreset?.second == d.past
+        if (!preset && look == currentLook(d)) return
+        banner = look
+        swapFilter(if (look == null && preset) null else { { lookSteps(it, look) } })
+    }
+
     fun applyPreset(p: Preset) = when (p.type) {
         PresetType.Filter -> applyFilter(p)
         PresetType.Text -> live.commit({ textSteps(p, doc!!) }) { presets = null }
         PresetType.Logo -> live.commit({ logoSteps(context, p, doc!!) }) { presets = null }
+    }
+
+    /** Malen geht direkt auf einer Pixel-Ebene, aber nicht auf der Effektebene oder dem Foto darunter: beides ist nicht (dauerhaft) zu sehen. */
+    fun paintable(): Boolean {
+        val d = doc ?: return false
+        val a = d.active ?: return false
+        val fx = fxLayer(d)
+        return a.kind == "Pixel" && (fx == null || (a != fx && a != photoLayer(d)))
     }
 
     fun sendStroke() {
@@ -388,8 +406,8 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         if (doc?.active?.hasMask != true) brush.target = PaintTarget.Layer
         val params = """{"points":$pts,${brush.params()}}"""
         val onLayer = brush.target == PaintTarget.Layer
-        if (!live.busy && (!onLayer || doc?.active?.kind == "Pixel")) return runThen("paint.stroke", params) { preview.clear() }
-        if (onLayer && brush.eraser && drawLayer(doc) == null && doc?.active?.kind != "Pixel") {
+        if (!live.busy && (!onLayer || paintable())) return runThen("paint.stroke", params) { preview.clear() }
+        if (onLayer && brush.eraser && drawLayer(doc) == null && !paintable()) {
             preview.clear()
             lastAction = "Fehler: Hier gibt es noch nichts Gezeichnetes. Zum Radieren an Text oder Einfügungen erst „+ Maske“ antippen."
             return
@@ -400,7 +418,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             val draw = drawLayer(d)
             val stroke = step("paint.stroke", JSONObject(params))
             when {
-                !onLayer || d?.active?.kind == "Pixel" -> steps(stroke)
+                !onLayer || paintable() -> steps(stroke)
                 draw != null -> steps(step("layer.select", JSONObject().put("layer", draw.id)), stroke)
                 else -> steps(
                     d?.layers?.firstOrNull()?.let { step("layer.select", JSONObject().put("layer", it.id)) },
@@ -421,12 +439,13 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 view.fit()
                 doc = DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.state() })
                 lastAction = ""
-                applied.clear()
+                effect.reset()
+                thumbs.clear()
+                opened++
                 lastPreset = null
                 presets = null
                 tool = Tool.View
                 tab = Tab.Filter
-                filterItem = null
                 currentFileName = name
                 brush.size = (max(r[0], r[1]) / 80f).coerceIn(4f, 200f)
                 LoadState.Done("$name · ${bytes.size / 1024} KB · ${r[2]} ms · ${NativeEngine.status()}")
@@ -464,7 +483,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         val arr = JSONObject(NativeEngine.query("layer.pickAt", """{"x":${p.x.toInt()},"y":${p.y.toInt()},"list":true,"select":false}""")).optJSONArray("layers")
             ?: return@runCatching null
         val layers = doc?.layers ?: return@runCatching null
-        val ok = (if (textOnly) layers.filter { it.kind == "Type" } else layers.dropLast(1).filter { it.adjust == null && it.visible }).map { it.id }.toSet()
+        val ok = (if (textOnly) layers.filter { it.kind == "Type" } else layers.dropLast(1).filter { it.adjust == null && it.visible && !it.name.startsWith(FX_LAYER) }).map { it.id }.toSet()
         (0 until arr.length()).map { arr.getJSONObject(it).getLong("layer") }.firstOrNull { it in ok }
     }.getOrNull()
     fun textLayerAt(p: Offset) = layerAt(p, true)
@@ -567,7 +586,6 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         when {
             tool != Tool.View && tool != Tool.Text && tool != Tool.Move -> tool = Tool.View
             live.busy -> {}
-            filterItem != null -> closeFilter()
             tool == Tool.Text && doc?.active?.text != null -> deselect()
             presets != null -> presets = null
             doc?.canUndo == true -> discard.value = true
@@ -599,7 +617,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                     val name = displayName(context, uri).replace(Regex("[^A-Za-z0-9._ -]"), "_").ifBlank { "bild.png" }
                     File(dir, name).also { f -> context.contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } } }
                 }
-                runThen("file.placeEmbedded", JSONObject().put("path", file.absolutePath).put("smartObject", true).put("scale", 60).toString()) { tool = Tool.Move }
+                live.commit({ steps(selectTop(doc!!), step("file.placeEmbedded", JSONObject().put("path", file.absolutePath).put("smartObject", true).put("scale", 60))) }) { tool = Tool.Move }
             } catch (t: Throwable) {
                 lastAction = "Fehler: ${t.message ?: t}"
             }
@@ -632,16 +650,14 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
         // Kopfleiste: zurück · rückgängig · wiederholen · Ebenen · herunterladen
-        // Solange ein Effekt noch nicht übernommen ist, zählen nur ✓ und ✕.
-        val open = filterItem?.effects?.isNotEmpty() == true
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { if (open) closeFilter() else if (d.canUndo) discard.value = true else close() }, enabled = !live.busy) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Zurück zur Galerie") }
+            IconButton(onClick = { if (d.canUndo) discard.value = true else close() }, enabled = !live.busy) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Zurück zur Galerie") }
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = { run("edit.undo", "{}") }, enabled = d.canUndo && !open) { Icon(Icons.AutoMirrored.Outlined.Undo, "Rückgängig") }
-            IconButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo && !open) { Icon(Icons.AutoMirrored.Outlined.Redo, "Wiederholen") }
-            IconButton(onClick = { showLayers = true }, enabled = !open) { Icon(Icons.Outlined.Layers, "Ebenen") }
-            IconButton(onClick = { showExport = true }, enabled = !open) { Icon(Icons.Outlined.Share, "Teilen / andere Formate") }
-            IconButton(onClick = { quickSave() }, enabled = !saving && !open) {
+            IconButton(onClick = { run("edit.undo", "{}") }, enabled = d.canUndo) { Icon(Icons.AutoMirrored.Outlined.Undo, "Rückgängig") }
+            IconButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo) { Icon(Icons.AutoMirrored.Outlined.Redo, "Wiederholen") }
+            IconButton(onClick = { showLayers = true }) { Icon(Icons.Outlined.Layers, "Ebenen") }
+            IconButton(onClick = { showExport = true }) { Icon(Icons.Outlined.Share, "Teilen / andere Formate") }
+            IconButton(onClick = { quickSave() }, enabled = !saving) {
                 if (saving) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Outlined.FileDownload, "Als PNG speichern")
             }
@@ -877,9 +893,11 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                 else -> detectTapGestures(
                                     onTap = {
                                         // Effekte mit Mittelpunkt: Tippen setzt die Mitte.
-                                        if (filterItem?.effects?.isNotEmpty() == true && effect.kind.centered && view.imageW > 0f) {
+                                        val kind = effect.item?.kind
+                                        val info = doc
+                                        if (tab == Tab.Effect && kind?.centered == true && info != null) {
                                             val p = view.toDoc(it)
-                                            effect.center = Offset((p.x / view.imageW).coerceIn(0f, 1f), (p.y / view.imageH).coerceIn(0f, 1f))
+                                            effect.moveCenter(kind, info, Offset((p.x / view.imageW).coerceIn(0f, 1f), (p.y / view.imageH).coerceIn(0f, 1f)))?.let { live.commit(it) }
                                         }
                                     },
                                     onDoubleTap = { view.toggleZoom(it) },
@@ -922,8 +940,10 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                     drawLine(pink, e + Offset(k * arm, k * arm), e + Offset(k * arm, 0f), line, StrokeCap.Round)
                 }
             }
-            if (!comparing && filterItem?.effects?.isNotEmpty() == true && effect.kind.centered) {
-                val at = view.toScreen(Offset(effect.center.x * view.imageW, effect.center.y * view.imageH))
+            val centered = effect.item?.kind?.takeIf { tab == Tab.Effect && it.centered }
+            if (!comparing && centered != null) {
+                val c = effect.center(centered, d)
+                val at = view.toScreen(Offset(c.x * view.imageW, c.y * view.imageH))
                 drawCircle(Color(0x66000000), 11.dp.toPx(), at, style = Stroke(4.dp.toPx()))
                 drawCircle(Color.White, 11.dp.toPx(), at, style = Stroke(2.dp.toPx()))
                 drawCircle(Color.White, 2.5.dp.toPx(), at)
@@ -960,6 +980,15 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                     }
                 }
 
+            // Name des gerade gewählten Looks, mit den Effekten, die er mitbringt.
+            LaunchedEffect(banner) { if (banner != null) { kotlinx.coroutines.delay(1300); banner = null } }
+            androidx.compose.animation.AnimatedContent(banner, Modifier.align(Alignment.TopCenter).padding(top = 28.dp), label = "Look") { b ->
+                if (b != null) Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    val soft = androidx.compose.ui.text.TextStyle(color = Color.White, shadow = androidx.compose.ui.graphics.Shadow(Color(0x99000000), Offset(0f, 2f), 10f))
+                    Text(b.german, style = soft, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    if (b.effects.isNotEmpty()) Text(b.effects, style = soft, fontSize = 14.sp)
+                }
+            }
             if (comparing) Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint("Vorher") }
             if (lastAction.startsWith("Fehler")) { // sonst nur Fehler anzeigen, keine Erfolgsmeldungen
                 Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint(lastAction) }
@@ -982,7 +1011,6 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
 
         // Untere Leiste: Bedienfeld des Werkzeugs oder Werkzeugreihe, darunter die Reiter.
         Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-            val fi = filterItem
             val text = d.active?.takeIf { it.text != null }
             when {
                 tool == Tool.Paint -> PaintPanel(brush, d, maxSize = (max(d.width, d.height) / 4f).coerceIn(50f, 1000f), run = run) { tool = Tool.View }
@@ -998,32 +1026,48 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         run("image.crop", """{"x":$x,"y":$y,"width":$w,"height":$h}""")
                     }) { Text("Freistellen") }
                 }
-                fi != null && fi.effects.isNotEmpty() -> EffectPanel(fi.german, fi.effects, effect, d, live, onApplied = { applied += AppliedEffect(doc?.past ?: 0, it) }) { filterItem = null }
-                fi != null -> FilterPanel(fi, d, run, live) { closeFilter() }
                 tool == Tool.Text && text != null -> TextPanel(text, d, live, onLook = { look = it }, onEdit = { textEdit = text }, onSave = { presetSave = PresetType.Text to text }, onDone = { deselect() })
                 presets != null -> {
                     val type = presets!!
                     // Gespeichert wird das Gewählte, sonst das Oberste dieser Art.
                     val source = when (type) {
-                        PresetType.Filter -> null
+                        PresetType.Filter -> null // steht im Filter-Raster
                         PresetType.Text -> d.layers.firstOrNull { it.text != null && it.bounds != null }
                         PresetType.Logo -> (listOfNotNull(d.active) + d.layers).firstOrNull { it.text == null && it.bounds != null }
                     }
                     PresetPanel(
-                        type, selected = lastPreset?.takeIf { it.second == d.past }?.first, enabled = !live.busy && !swapping,
-                        canSave = if (type == PresetType.Filter) filterParts(d, applied).isNotEmpty() else source != null,
+                        type, selected = null, enabled = !live.busy && !swapping,
+                        canSave = source != null,
                         onSave = { presetSave = type to source }, onPick = { applyPreset(it) }, onEdit = { presetEdit = it }, onDone = { presets = null },
                     )
                 }
-                else -> ToolRow(columns = when (tab) { Tab.Filter -> 4; Tab.Text -> 2; else -> 3 }) {
-                    when (tab) {
-                        Tab.Filter -> {
-                            ToolItem(Icons.Outlined.Bookmarks, "Vorlagen") { presets = PresetType.Filter }
-                            FILTER_ITEMS.forEach { f -> ToolItem(f.icon, f.german) {
-                                if (f.effects.isNotEmpty()) effect.open(f.effects)
-                                filterItem = f
-                            } }
+                tab == Tab.Filter -> {
+                    // Kacheln nacheinander im Hintergrund rechnen; neu, wenn sich Bildform oder Vorlagen ändern.
+                    LaunchedEffect(opened, shape, d.width, d.height, PresetStore.all.toList()) {
+                        val jobs: List<Pair<String, (DocInfo) -> org.json.JSONArray>> =
+                            listOf<Pair<String, (DocInfo) -> org.json.JSONArray>>("original" to { lookSteps(it, null) }) +
+                                LOOKS.map { l -> favoriteId(l) to { i: DocInfo -> lookSteps(i, l) } } +
+                                PresetStore.all.filter { it.type == PresetType.Filter }.map { p -> favoriteId(p) to { i: DocInfo -> filterSteps(p, i) } }
+                        for ((id, build) in jobs) {
+                            // Läuft gerade eine Änderung, passen die Ebenen kurz nicht zusammen: dann gleich noch einmal.
+                            for (attempt in 1..3) {
+                                while (live.busy || swapping) kotlinx.coroutines.delay(100)
+                                val now = doc ?: break
+                                val img = withContext(Dispatchers.Default) { runCatching { thumbnail(build(now)) }.getOrNull() }
+                                if (img != null) { thumbs[id] = img; break }
+                                kotlinx.coroutines.delay(200)
+                            }
                         }
+                    }
+                    FilterPanel(
+                        d, live, thumbs, presetOn = lastPreset?.takeIf { it.second == d.past }?.first, enabled = !live.busy && !swapping,
+                        onLook = { applyLook(it) }, onPreset = { applyPreset(it) }, onEdit = { presetEdit = it }, onSave = { presetSave = PresetType.Filter to null },
+                        onFavorite = { Favorites.toggle(context, it) },
+                    )
+                }
+                tab == Tab.Effect -> EffectPanel(d, effect, live)
+                else -> ToolRow(columns = if (tab == Tab.Text) 2 else 3) {
+                    when (tab) {
                         Tab.Text -> {
                             ToolItem(Icons.Outlined.TextFields, "Neuer Text") { textAt = Offset(d.width / 2f, d.height / 2f) }
                             ToolItem(Icons.Outlined.Bookmarks, "Vorlage") { presets = PresetType.Text }
@@ -1046,25 +1090,25 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                             ToolItem(Icons.Outlined.Brush, "Pinsel") { tool = Tool.Paint }
                             ToolItem(Icons.Outlined.Straighten, "Mehr") { showImage = true }
                         }
+                        else -> {}
                     }
                 }
             }
             // Reiter: nur Schrift, der gewählte mit kleinem Dreieck darüber.
-            if (fi?.effects?.isNotEmpty() != true) Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                 Tab.entries.forEach { t ->
                     val on = t == tab
                     Column(
                         Modifier.clip(MaterialTheme.shapes.small).clickable {
                             tab = t
-                            filterItem = null
                             presets = null
                             tool = when (t) { Tab.Text -> Tool.Text; Tab.Insert -> Tool.Move; else -> Tool.View }
-                        }.padding(horizontal = 10.dp, vertical = 4.dp),
+                        }.padding(horizontal = 6.dp, vertical = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text("▼", fontSize = 9.sp, color = if (on) MaterialTheme.colorScheme.primary else Color.Transparent)
                         Text(
-                            t.label, fontSize = 16.sp, letterSpacing = 0.5.sp,
+                            t.label, fontSize = 14.sp, letterSpacing = 0.3.sp,
                             fontWeight = if (on) FontWeight.Bold else FontWeight.Medium,
                             color = if (on) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                         )
@@ -1073,7 +1117,10 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             }
         }
     }
-    if (showLayers) LayersSheet(d, onDismiss = { showLayers = false }, run = run)
+    if (showLayers) LayersSheet(d, onDismiss = { showLayers = false }) { id, params ->
+        // Ohne Effektebene muss das versteckte Foto wieder erscheinen.
+        if (id == "layer.delete" && d.active != null && d.active == fxLayer(d)) live.commit({ steps(*fxSteps(doc!!, emptyList()).toTypedArray()) }) else run(id, params)
+    }
     if (showImage) ImageSheet(d, onDismiss = { showImage = false }, onCrop = {
         crop = Rect(0f, 0f, d.width.toFloat(), d.height.toFloat())
         tool = Tool.Crop
@@ -1095,13 +1142,13 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 .put("size", (px * 72f / d.resolution).toDouble()).put("color", look.color.hex())
                 .put("fauxBold", look.bold).put("fauxItalic", look.italic).put("underline", look.underline).put("strikethrough", look.strike)
             look.font?.let { p.put("font", it) }
-            run("type.create", p.toString())
+            live.commit({ steps(selectTop(doc!!), step("type.create", p)) })
         }
     }
     presetSave?.let { (type, layer) ->
-        val parts = remember(type) { if (type == PresetType.Filter) filterParts(d, applied) else emptyList() }
+        val parts = remember(type) { if (type == PresetType.Filter) filterParts(d) else emptyList() }
         val suggestion = when (type) {
-            PresetType.Filter -> generateSequence(1) { it + 1 }.map { "Filter $it" }.first { PresetStore.find(type, it) == null }
+            PresetType.Filter -> generateSequence(1) { it + 1 }.map { "Mein Filter $it" }.first { PresetStore.find(type, it) == null }
             PresetType.Text -> layer?.text?.optString("text").orEmpty().trim().lineSequence().first().take(24)
             PresetType.Logo -> layer?.name.orEmpty().substringBeforeLast('.').take(24)
         }

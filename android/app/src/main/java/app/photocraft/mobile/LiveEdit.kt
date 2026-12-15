@@ -1,6 +1,7 @@
 package app.photocraft.mobile
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
@@ -28,8 +29,8 @@ class LiveEdit(private val scope: CoroutineScope, private val onState: (DocInfo)
     private var pumping = false
 
     /** Gerade wird eine Änderung ins volle Bild übernommen. */
-    var busy by mutableStateOf(false)
-        private set
+    val busy get() = commits > 0
+    private var commits by mutableIntStateOf(0)
 
     /** Das Bild zeigt gerade eine Vorschau, nicht den Stand des Dokuments. */
     var showing by mutableStateOf(false)
@@ -62,7 +63,7 @@ class LiveEdit(private val scope: CoroutineScope, private val onState: (DocInfo)
     /** Änderung übernehmen (ein Rückgängig-Schritt). */
     fun commit(steps: () -> JSONArray, then: () -> Unit = {}) {
         next = null
-        busy = true
+        commits++
         scope.launch {
             try {
                 lock.withLock {
@@ -73,16 +74,9 @@ class LiveEdit(private val scope: CoroutineScope, private val onState: (DocInfo)
             } catch (t: Throwable) {
                 onError(t)
             } finally {
-                busy = false
+                commits--
                 showing = next != null
             }
         }
-    }
-
-    /** Vorschau verwerfen. */
-    fun cancel() {
-        next = null
-        showing = false
-        scope.launch { lock.withLock { if (next == null) NativeEngine.clearPreview() } }
     }
 }

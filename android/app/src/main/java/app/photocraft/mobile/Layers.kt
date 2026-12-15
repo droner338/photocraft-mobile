@@ -59,7 +59,10 @@ data class LayerItem(
     val bounds: Rect? = null,
     /** Drehung in Grad (nur Text und eingefügte Bilder). */
     val angle: Float = 0f,
-)
+) {
+    /** Name für die Anzeige, ohne das Rezept der Effektebene. */
+    val title get() = if (name.startsWith(FX_LAYER)) "Effekte" else name
+}
 
 data class DocInfo(
     val width: Int = 0,
@@ -197,7 +200,7 @@ private fun LayerRow(l: LayerItem, onSelect: () -> Unit, onVisible: (Boolean) ->
         Checkbox(checked = l.visible, onCheckedChange = onVisible)
         Box(Modifier.width((l.depth * 16).dp))
         Column(Modifier.weight(1f)) {
-            Text(l.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(l.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
                 "${kindGerman(l.kind)}${if (l.hasMask) " + Maske" else ""} · ${l.opacity} % · ${BlendModes.german(l.blend)}",
                 style = MaterialTheme.typography.bodySmall,
@@ -213,7 +216,7 @@ private fun ActiveLayerControls(l: LayerItem, run: (String, String) -> Unit) {
     var opacity by remember(l.id, l.opacity) { mutableFloatStateOf(l.opacity.toFloat()) }
     var menu by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 16.dp)) {
-        Text("„${l.name}“", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("„${l.title}“", style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Deckkraft", Modifier.width(112.dp))
             Slider(
