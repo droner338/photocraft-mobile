@@ -226,6 +226,9 @@ data class FilterItem(
     val effects: List<EffectKind> = emptyList(),
 )
 
+/** Regler für die Deckkraft der Korrekturebene statt für einen ihrer Werte: 0 = Farbe, 100 = ganz schwarzweiß. */
+private const val STRENGTH_KEY = "strength"
+
 val FILTER_ITEMS = listOf(
     FilterItem("Blur", Icons.Outlined.BlurOn, effects = BLUR_KINDS),
     FilterItem("Helligkeit", Icons.Outlined.LightMode, "brightnessContrast", listOf(
@@ -239,7 +242,8 @@ val FILTER_ITEMS = listOf(
     FilterItem("Belichtung", Icons.Outlined.Exposure, "exposure", listOf(
         AdjustSlider("exposure", "Belichtung", -5f..5f, 2), AdjustSlider("offset", "Versatz", -0.5f..0.5f, 3),
         AdjustSlider("gamma", "Gamma", 0.1f..3f, 2, 1f))),
-    FilterItem("Schwarzweiß", Icons.Outlined.FilterBAndW, "blackWhite"),
+    FilterItem("Schwarzweiß", Icons.Outlined.FilterBAndW, "blackWhite", listOf(
+        AdjustSlider(STRENGTH_KEY, "Stärke", 0f..100f))),
     FilterItem("Körnung", Icons.Outlined.Grain, effects = GRAIN_KINDS),
 )
 
@@ -252,11 +256,13 @@ private fun adjustLayer(item: FilterItem, doc: DocInfo): LayerItem? {
 }
 
 /** Setzt [key] auf der Korrekturebene; legt sie vorher an, wenn es sie noch nicht gibt. */
-private fun adjustSteps(item: FilterItem, doc: DocInfo, key: String? = null, value: String = ""): JSONArray {
+private fun adjustSteps(item: FilterItem, doc: DocInfo, key: String, value: String): JSONArray {
     val layer = adjustLayer(item, doc)
+    val params = JSONObject().apply { if (layer != null) put("layer", layer.id) }
     return steps(
         if (layer == null) step("layer.newAdjustmentLayer.${item.kind}", JSONObject().put("name", item.german)) else null,
-        key?.let { step("layer.setAdjustment", JSONObject().apply { if (layer != null) put("layer", layer.id) }.put(it, value.toDouble())) },
+        if (key == STRENGTH_KEY) step("layer.setProps", params.put("opacity", value.toDouble() / 100.0))
+        else step("layer.setAdjustment", params.put(key, value.toDouble())),
     )
 }
 
@@ -271,15 +277,12 @@ fun FilterPanel(item: FilterItem, doc: DocInfo, run: (String, String) -> Unit, l
             if (layer != null) TextButton(onClick = { run("layer.delete", """{"layer":${layer.id}}""") }) { Text("Entfernen") }
             TextButton(onClick = onDone) { Text("Fertig") }
         }
-        if (item.sliders.isEmpty()) {
-            Text(
-                if (layer != null) "Ist aktiv. „Entfernen“ nimmt es wieder weg." else "Tippe auf „Anwenden“.",
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (layer == null) TextButton(onClick = { live.commit({ adjustSteps(item, now) }) }, enabled = !live.busy) { Text("Anwenden") }
-        }
         item.sliders.forEach { s ->
-            val v = layer?.adjust?.optDouble(s.key, s.default.toDouble())?.toFloat() ?: s.default
+            val v = when {
+                layer == null -> s.default
+                s.key == STRENGTH_KEY -> layer.opacity.toFloat()
+                else -> layer.adjust?.optDouble(s.key, s.default.toDouble())?.toFloat() ?: s.default
+            }
             LabeledSlider(s.german, v, s.range, { num(it, s.decimals) }, onChange = { nv -> live.preview { adjustSteps(item, now, s.key, num(nv, s.decimals)) } }) { nv ->
                 live.commit({ adjustSteps(item, now, s.key, num(nv, s.decimals)) })
             }

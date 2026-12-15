@@ -34,11 +34,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 enum class ExportFormat(val ext: String, val mime: String, val label: String) {
@@ -47,15 +51,34 @@ enum class ExportFormat(val ext: String, val mime: String, val label: String) {
     Psd("psd", "image/vnd.adobe.photoshop", "PSD (mit Ebenen)"),
 }
 
+/** Eindeutiger Name für jede gespeicherte Kopie, damit sie nie wie das Original heißt. */
+private fun copyName(now: Date = Date()) = "PhotoCraft_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(now)
+
+/**
+ * Setzt das Aufnahmedatum der Kopie auf jetzt. Die Engine übernimmt sonst das Datum des Ursprungsbilds,
+ * und die Galerie sortiert die Kopie bei den alten Bildern ein.
+ */
+private fun stampNow(file: File, now: Date = Date()) {
+    val date = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(now)
+    val zone = SimpleDateFormat("XXX", Locale.ROOT).format(now).let { if (it == "Z") "+00:00" else it }
+    val exif = ExifInterface(file)
+    for (tag in listOf(ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED)) exif.setAttribute(tag, date)
+    for (tag in listOf(ExifInterface.TAG_OFFSET_TIME, ExifInterface.TAG_OFFSET_TIME_ORIGINAL, ExifInterface.TAG_OFFSET_TIME_DIGITIZED)) exif.setAttribute(tag, zone)
+    for (tag in listOf(ExifInterface.TAG_SUBSEC_TIME, ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
+        ExifInterface.TAG_GPS_DATESTAMP, ExifInterface.TAG_GPS_TIMESTAMP)) exif.setAttribute(tag, null)
+    exif.saveAttributes()
+}
+
 /** Schreibt das Dokument über die Engine in den Cache und gibt die Datei zurück. Blockiert. */
-private fun exportToCache(context: Context, baseName: String, format: ExportFormat, quality: Int): File {
+private fun exportToCache(context: Context, format: ExportFormat, quality: Int): File {
     val dir = File(context.cacheDir, "export").apply { mkdirs() }
     dir.listFiles()?.forEach { it.delete() } // nur unsere eigenen, alten Exporte
-    val file = File(dir, "$baseName.${format.ext}")
+    val file = File(dir, "${copyName()}.${format.ext}")
     val params = JSONObject().put("path", file.absolutePath)
     if (format == ExportFormat.Jpg) params.put("quality", quality)
     NativeEngine.query("file.saveACopy", params.toString())
     check(file.exists() && file.length() > 0) { "Export hat keine Datei geschrieben" }
+    if (format != ExportFormat.Psd) stampNow(file)
     return file
 }
 
@@ -70,7 +93,7 @@ private fun shareFile(context: Context, file: File, format: ExportFormat) {
     context.startActivity(Intent.createChooser(send, "Bild teilen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
-/** Legt das Bild unter „Bilder/PhotoCraft“ ab (ohne Speicherberechtigung, ab Android 10). */
+/** Legt das Bild als neue Datei unter „Bilder/PhotoCraft“ ab; vorhandene Bilder bleiben unberührt (ohne Speicherberechtigung, ab Android 10). */
 private fun saveToGallery(context: Context, file: File, format: ExportFormat) {
     val values = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
@@ -92,13 +115,13 @@ private fun saveToGallery(context: Context, file: File, format: ExportFormat) {
 }
 
 /** Download-Knopf: aktuelles Bild ohne Rückfrage als PNG unter „Bilder/PhotoCraft“ speichern. Blockiert. */
-fun quickSavePng(context: Context, baseName: String) {
-    saveToGallery(context, exportToCache(context, baseName, ExportFormat.Png, 12), ExportFormat.Png)
+fun quickSavePng(context: Context) {
+    saveToGallery(context, exportToCache(context, ExportFormat.Png, 12), ExportFormat.Png)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ExportSheet(baseName: String, onDismiss: () -> Unit, onResult: (String) -> Unit) {
+fun ExportSheet(onDismiss: () -> Unit, onResult: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var format by rememberSaveable { mutableStateOf(ExportFormat.Jpg) }
@@ -109,7 +132,7 @@ fun ExportSheet(baseName: String, onDismiss: () -> Unit, onResult: (String) -> U
         busy = true
         scope.launch {
             try {
-                val file = withContext(Dispatchers.Default) { exportToCache(context, baseName, format, quality.roundToInt()) }
+                val file = withContext(Dispatchers.Default) { exportToCache(context, format, quality.roundToInt()) }
                 block(file)
                 onResult(action)
                 onDismiss()
@@ -151,7 +174,7 @@ fun ExportSheet(baseName: String, onDismiss: () -> Unit, onResult: (String) -> U
                     }
                 }
             }
-            OutlinedButton(onClick = { saveAs.launch("$baseName.${format.ext}") }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Als Datei speichern …") }
+            OutlinedButton(onClick = { saveAs.launch("${copyName()}.${format.ext}") }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Als Datei speichern …") }
             if (busy) Text("Exportiere …", style = MaterialTheme.typography.bodySmall)
         }
     }

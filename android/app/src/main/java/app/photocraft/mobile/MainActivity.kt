@@ -306,7 +306,6 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     var look by remember { mutableStateOf(TextLook()) }
     val effect = remember { EffectState() }
     var comparing by remember { mutableStateOf(false) }
-    var fileName by remember { mutableStateOf("bild") }
     var showExport by remember { mutableStateOf(false) }
     var bigFile by remember { mutableStateOf<Pair<Uri, Long>?>(null) }
 
@@ -388,7 +387,6 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 tool = Tool.View
                 tab = Tab.Filter
                 filterItem = null
-                fileName = name.substringBeforeLast('.').ifBlank { "bild" }
                 currentFileName = name
                 brush.size = (max(r[0], r[1]) / 80f).coerceIn(4f, 200f)
                 LoadState.Done("$name · ${bytes.size / 1024} KB · ${r[2]} ms · ${NativeEngine.status()}")
@@ -505,7 +503,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         saving = true
         scope.launch {
             lastAction = try {
-                withContext(Dispatchers.Default) { quickSavePng(context, fileName) }
+                withContext(Dispatchers.Default) { quickSavePng(context) }
                 SAVED_MSG
             } catch (t: Throwable) {
                 "Fehler beim Speichern: ${t.message ?: t}"
@@ -1019,7 +1017,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         crop = Rect(0f, 0f, d.width.toFloat(), d.height.toFloat())
         tool = Tool.Crop
     }, run = run)
-    if (showExport) ExportSheet(fileName, onDismiss = { showExport = false }) {
+    if (showExport) ExportSheet(onDismiss = { showExport = false }) {
         when (it) {
             "Geteilt" -> shareWaiting = true // Popup erst nach der Rückkehr aus der Teilen-Auswahl
             "In Galerie gespeichert", "Gespeichert" -> lastAction = SAVED_MSG
