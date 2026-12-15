@@ -23,10 +23,11 @@ Die SHA-256-Prüfsumme jeder APK steht in den Release-Notizen.
 - Bild: Freistellen, 90°/180° drehen, gerade richten, spiegeln, verkleinern
 - Filter: 14 fertige Looks mit Vorschau am eigenen Foto, Stärke per Lineal, Favoriten
 - Effekte: Helligkeit, Kontrast, Farbe, Wärme, Belichtung, Schwarzweiß, 8 Blur-Arten, Glow, Vignette, Körnung – alles nachträglich änderbar
-- Vorlagen: eigene Filter, Texte und Logos speichern und mit einem Tipp anwenden
+- Vorlagen: eigene Filter, Texte und Logos speichern und mit einem Tipp anwenden; Stärke von Filter-Vorlagen per Lineal
 - Einfügen: Bild oder Logo (auch PNG mit Transparenz) als Ebene, mit dem Finger verschieben, drehen, vergrößern
 - Pinsel und Radierer mit S-Pen-Druck, Ebenenmasken
 - Textebenen mit eigenen Schriften (TTF/OTF laden) (auch als ZIP), Deckkraft, Fett/Kursiv/Unterstrichen/Durchgestrichen; Text mit dem Finger verschieben, mit zwei Fingern drehen und vergrößern
+- Auch für sehr große Fotos (bis 150 Megapixel getestet)
 - Rückgängig/Wiederholen
 - Export als JPG, PNG oder PSD; Teilen, in Galerie speichern
 - Automatische Sicherung, wenn Android die App im Hintergrund beendet
