@@ -243,6 +243,9 @@ private enum class Tool { View, Crop, Paint, Text, Move }
 private const val SAVED_MSG = "saved"
 private const val SHARED_MSG = "shared"
 
+/** Oberste Ebene, wenn darauf schon gezeichnet wurde. */
+private fun drawLayer(doc: DocInfo?): LayerItem? = doc?.layers?.firstOrNull()?.takeIf { it.kind == "Pixel" && it.name == DRAW_LAYER && it.visible }
+
 /** So lange den Finger ruhig halten, bis das Vorher-Bild erscheint. */
 private const val HOLD_MS = 280L
 
@@ -333,7 +336,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
 
     // Live-Vorschau für Farbkorrekturen, Blur und Text.
     val live = remember {
-        LiveEdit(scope, onState = { adopt(it) }) { lastAction = "Fehler: ${germanError(it.message ?: it.toString())}" }
+        LiveEdit(scope, onState = { adopt(it) }) { preview.clear(); lastAction = "Fehler: ${germanError(it.message ?: it.toString())}" }
     }
 
     /** Offenes Filter-Bedienfeld schließen; ein nicht übernommener Effekt verschwindet wieder. */
@@ -346,7 +349,29 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         if (strokePts.isEmpty()) return
         val pts = strokePts.joinToString(",", "[", "]") { "[${f1(it[0])},${f1(it[1])},${String.format(Locale.ROOT, "%.2f", it[2])}]" }
         strokePts.clear()
-        runThen("paint.stroke", """{"points":$pts,${brush.params()}}""") { preview.clear() }
+        if (doc?.active?.hasMask != true) brush.target = PaintTarget.Layer
+        val params = """{"points":$pts,${brush.params()}}"""
+        val onLayer = brush.target == PaintTarget.Layer
+        if (!live.busy && (!onLayer || doc?.active?.kind == "Pixel")) return runThen("paint.stroke", params) { preview.clear() }
+        if (onLayer && brush.eraser && drawLayer(doc) == null && doc?.active?.kind != "Pixel") {
+            preview.clear()
+            lastAction = "Fehler: Hier gibt es noch nichts Gezeichnetes. Zum Radieren an Text oder Einfügungen erst „+ Maske“ antippen."
+            return
+        }
+        // Auf Text, Einfügungen und Farbfilter lässt sich nicht malen: auf eine eigene Ebene „Zeichnung“ ganz oben zeichnen.
+        live.commit({
+            val d = doc
+            val draw = drawLayer(d)
+            val stroke = step("paint.stroke", JSONObject(params))
+            when {
+                !onLayer || d?.active?.kind == "Pixel" -> steps(stroke)
+                draw != null -> steps(step("layer.select", JSONObject().put("layer", draw.id)), stroke)
+                else -> steps(
+                    d?.layers?.firstOrNull()?.let { step("layer.select", JSONObject().put("layer", it.id)) },
+                    step("layer.new.layer", JSONObject().put("name", DRAW_LAYER)), stroke,
+                )
+            }
+        }) { preview.clear() }
     }
 
     fun openWith(load: () -> Pair<String, ByteArray>) {

@@ -32,6 +32,9 @@ import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
+/** Ebene, die der Pinsel anlegt, wenn auf der gewählten nicht gemalt werden kann. */
+const val DRAW_LAYER = "Zeichnung"
+
 /** Regler eines Effekts; meist 0–100 %. */
 data class EffectSlider(val key: String, val german: String, val default: Float, val range: ClosedFloatingPointRange<Float> = 1f..100f, val unit: String = " %")
 
@@ -114,9 +117,9 @@ class EffectState {
     fun value(s: EffectSlider) = values["${kind.german}/${s.key}"] ?: s.default
     fun set(s: EffectSlider, v: Float) { values = values + ("${kind.german}/${s.key}" to v) }
 
-    /** Bildfilter brauchen eine Pixel-Ebene: die gewählte, sonst die unterste sichtbare (normalerweise das Foto). */
+    /** Bildfilter brauchen eine Pixel-Ebene: die gewählte (außer der Zeichnung), sonst die unterste sichtbare (normalerweise das Foto). */
     private fun target(doc: DocInfo): LayerItem? =
-        doc.active?.takeIf { it.kind == "Pixel" && it.visible } ?: doc.layers.lastOrNull { it.kind == "Pixel" && it.visible }
+        doc.active?.takeIf { it.kind == "Pixel" && it.visible && it.name != DRAW_LAYER } ?: doc.layers.lastOrNull { it.kind == "Pixel" && it.visible }
 
     fun steps(doc: DocInfo) = steps(*buildList {
         val photo = target(doc) ?: error("Es gibt kein sichtbares Bild, auf das der Filter wirken kann.")
