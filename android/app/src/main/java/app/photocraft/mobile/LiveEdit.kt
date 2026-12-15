@@ -31,9 +31,14 @@ class LiveEdit(private val scope: CoroutineScope, private val onState: (DocInfo)
     var busy by mutableStateOf(false)
         private set
 
+    /** Das Bild zeigt gerade eine Vorschau, nicht den Stand des Dokuments. */
+    var showing by mutableStateOf(false)
+        private set
+
     /** Vorschau zeigen. Kommen Werte schneller, als gerechnet werden kann, zählt nur der neueste. */
     fun preview(steps: () -> JSONArray) {
         next = steps
+        showing = true
         if (pumping) return
         pumping = true
         scope.launch {
@@ -46,6 +51,7 @@ class LiveEdit(private val scope: CoroutineScope, private val onState: (DocInfo)
                 }
             } catch (t: Throwable) {
                 next = null
+                showing = false
                 onError(t)
             } finally {
                 pumping = false
@@ -68,6 +74,7 @@ class LiveEdit(private val scope: CoroutineScope, private val onState: (DocInfo)
                 onError(t)
             } finally {
                 busy = false
+                showing = next != null
             }
         }
     }
@@ -75,6 +82,7 @@ class LiveEdit(private val scope: CoroutineScope, private val onState: (DocInfo)
     /** Vorschau verwerfen. */
     fun cancel() {
         next = null
+        showing = false
         scope.launch { lock.withLock { if (next == null) NativeEngine.clearPreview() } }
     }
 }

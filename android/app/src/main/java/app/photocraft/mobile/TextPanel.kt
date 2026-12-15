@@ -80,14 +80,14 @@ data class TextLook(
     val bold: Boolean = false, val italic: Boolean = false, val underline: Boolean = false, val strike: Boolean = false,
 )
 
-/** Werte einer Textebene aus dem Engine-Zustand. Größen in Bildpunkten, so wie sie im Bild erscheinen. */
-class TextValues(layer: LayerItem, private val resolution: Float) {
+/** Werte einer Textebene aus dem Engine-Zustand. Größen in Bildpunkten, so wie sie im Bild erscheinen. [grown]: so stark ist die Ebene eben gewachsen, ohne dass die Effekte mitkamen. */
+class TextValues(layer: LayerItem, private val resolution: Float, grown: Float = 1f) {
     val id = layer.id
     private val t = layer.text ?: JSONObject()
     private val fx = layer.fx
     val text: String = t.optString("text")
     private val scale = t.optDouble("scale", 1.0).toFloat().takeIf { it > 0.001f } ?: 1f
-    val size = t.optDouble("size", 48.0).toFloat() * scale
+    val size = t.optDouble("size", 48.0).toFloat() * scale / grown
     val opacity = layer.opacity.toFloat()
     val look = TextLook(parseColor(t.optString("color")) ?: Color.White, t.optString("font").ifBlank { null },
         t.optBoolean("bold"), t.optBoolean("italic"), t.optBoolean("underline"), t.optBoolean("strike"))
@@ -102,44 +102,80 @@ class TextValues(layer: LayerItem, private val resolution: Float) {
         return step("type.edit", JSONObject().put("layer", id).put("runs", JSONArray().put(run)))
     }
 
-    fun sizeStep(px: Float) = style("size" to (px / scale * 72f / resolution).toDouble())
+    /** Neue Schriftgröße; Rand, Schatten und Leuchten wachsen mit. */
+    fun sizeSteps(px: Float): JSONArray {
+        val k = px / size
+        return steps(
+            style("size" to (px / scale * 72f / resolution).toDouble()),
+            strokeColor?.let { strokeRaw(it, rim * k) }, reShadow(rim * k, k), reGlow(rim * k, k),
+        )
+    }
 
-    fun opacityStep(percent: Float) = step("layer.setProps", JSONObject().put("layer", id).put("opacity", (percent / 100f).toDouble()))
+    /** Nach dem Vergrößern mit den Fingern um [k]: die Effekte nachziehen, im selben Rückgängig-Schritt ([key]). Null = keine Effekte. */
+    fun growEffects(k: Float, key: String): JSONArray? {
+        val s = listOfNotNull(strokeColor?.let { strokeRaw(it, rim * k) }, reShadow(rim * k, k), reGlow(rim * k, k))
+        s.forEach { it.getJSONObject("params").put("coalesce", key) }
+        return if (s.isEmpty()) null else steps(*s.toTypedArray())
+    }
+
+    fun opacityStep(percent: Float) = steps(step("layer.setProps", JSONObject().put("layer", id).put("opacity", (percent / 100f).toDouble())))
 
     private fun effect(kind: String, vararg p: Pair<String, Any>) =
         step("layer.layerStyle.$kind", JSONObject().put("layer", id).apply { p.forEach { (k, v) -> put(k, if (v is Float) v.toDouble() else v) } }, "size", "distance")
 
-    fun off(kind: String) = effect(kind, "enabled" to false)
+    private fun off(kind: String) = effect(kind, "enabled" to false)
 
     // Regler 0–100 bezogen auf die Schriftgröße, damit die Effekte bei jedem Text gleich wirken.
-    private fun px(percent: Float, share: Float) = (size * share * percent / 100f).coerceIn(0f, 250f)
-    private fun percent(o: JSONObject?, share: Float, default: Float) =
-        o?.let { (it.optDouble("size").toFloat() / (size * share) * 100f).coerceIn(0f, 100f) } ?: default
+    // Schatten und Leuchten beginnen außen am Rand ([rim]), sonst verschwänden sie hinter einem dicken Rand:
+    // die Engine rechnet vom Buchstaben aus, also kommt die Randbreite als deckender Teil („spread“) dazu.
+    private fun px(percent: Float, share: Float) = size * share * percent / 100f
+    private fun percent(px: Float, share: Float) = (px / (size * share) * 100f).coerceIn(0f, 100f)
+    private fun num(o: JSONObject?, key: String) = o?.optDouble(key, 0.0)?.toFloat() ?: 0f
 
-    val strokeColor get() = stroke?.let { parseColor(it.optString("color")) }
-    val strokeWidth get() = percent(stroke, 0.25f, 25f)
-    fun strokeStep(color: Color, width: Float) =
-        effect("stroke", "color" to color.hex(), "size" to px(width, 0.25f).coerceAtLeast(1f), "position" to "outside", "opacity" to 100f)
+    private val rim = num(stroke, "size")
 
-    val shadowColor get() = shadow?.let { parseColor(it.optString("color")) }
-    private val shadowAngle get() = Math.toRadians(shadow?.optDouble("angle") ?: 135.0).toFloat()
-    private val shadowDist get() = shadow?.let { it.optDouble("distance").toFloat() / size * 100f } ?: 11.3f
-    val shadowX get() = -cos(shadowAngle) * shadowDist
-    val shadowY get() = sin(shadowAngle) * shadowDist
-    val shadowBlur get() = percent(shadow, 0.5f, 15f)
-    val shadowOpacity get() = shadow?.optDouble("opacity")?.toFloat() ?: 70f
+    val strokeColor = stroke?.let { parseColor(it.optString("color")) }
+    val strokeWidth = if (stroke == null) 25f else percent(rim, 0.25f)
+    private fun strokeRaw(color: Color, px: Float) = effect("stroke", "color" to color.hex(), "size" to px, "position" to "outside", "opacity" to 100f)
+    fun strokeSteps(color: Color, width: Float): JSONArray {
+        val w = px(width, 0.25f).coerceAtLeast(1f)
+        return steps(strokeRaw(color, w), reShadow(w), reGlow(w))
+    }
+    fun strokeOff() = steps(off("stroke"), reShadow(0f), reGlow(0f))
+
+    val shadowColor = shadow?.let { parseColor(it.optString("color")) }
+    private val shadowAngle = Math.toRadians(shadow?.optDouble("angle") ?: 135.0).toFloat()
+    private val shadowDist = if (shadow == null) 11.3f else num(shadow, "distance") / size * 100f
+    val shadowX = -cos(shadowAngle) * shadowDist
+    val shadowY = sin(shadowAngle) * shadowDist
+    val shadowBlur = if (shadow == null) 15f else percent(num(shadow, "size") - rim, 0.5f)
+    val shadowOpacity = if (shadow == null) 70f else num(shadow, "opacity")
 
     /** [x], [y] in Prozent der Schriftgröße; positiv = nach rechts bzw. unten. */
-    fun shadowStep(color: Color, x: Float, y: Float, blur: Float, opacity: Float) = effect(
-        "dropShadow", "color" to color.hex(), "angle" to Math.toDegrees(atan2(y, -x).toDouble()), "distance" to size * hypot(x, y) / 100f,
-        "useGlobalLight" to false, "spread" to 0f, "size" to px(blur, 0.5f), "opacity" to opacity)
+    private fun shadowRaw(color: Color, x: Float, y: Float, blur: Float, opacity: Float, rim: Float, k: Float = 1f): JSONObject {
+        val soft = px(blur, 0.5f) * k
+        val total = soft + rim
+        return effect(
+            "dropShadow", "color" to color.hex(), "angle" to Math.toDegrees(atan2(y, -x).toDouble()), "distance" to size * k * hypot(x, y) / 100f,
+            "useGlobalLight" to false, "size" to total, "spread" to if (total > 0f) rim / total * 100f else 0f, "opacity" to opacity)
+    }
+    fun shadowSteps(color: Color, x: Float, y: Float, blur: Float, opacity: Float) = steps(shadowRaw(color, x, y, blur, opacity, rim))
+    fun shadowOff() = steps(off("dropShadow"))
+    private fun reShadow(rim: Float, k: Float = 1f) = shadowColor?.let { shadowRaw(it, shadowX, shadowY, shadowBlur, shadowOpacity, rim, k) }
 
-    val glowColor get() = glow?.let { parseColor(it.optString("color")) }
-    val glowSize get() = percent(glow, 0.6f, 40f)
-    val glowNeon get() = (glow?.optDouble("spread") ?: 0.0) > 15.0
-    fun glowStep(color: Color, size: Float, neon: Boolean) = effect(
-        "outerGlow", "color" to color.hex(), "size" to px(size, 0.6f).coerceAtLeast(1f), "spread" to if (neon) 35f else 5f,
-        "opacity" to 90f, "blend" to "normal", "technique" to "softer")
+    val glowColor = glow?.let { parseColor(it.optString("color")) }
+    private val glowPx = (num(glow, "size") - rim).coerceAtLeast(1f)
+    val glowSize = if (glow == null) 40f else percent(glowPx, 0.6f)
+    val glowNeon = glow != null && (num(glow, "size") * num(glow, "spread") / 100f - rim) / glowPx > 0.15f
+    private fun glowRaw(color: Color, px: Float, neon: Boolean, rim: Float): JSONObject {
+        val total = px.coerceAtLeast(1f) + rim
+        return effect(
+            "outerGlow", "color" to color.hex(), "size" to total, "spread" to (rim + px * if (neon) 0.35f else 0.05f) / total * 100f,
+            "opacity" to 90f, "blend" to "normal", "technique" to "softer")
+    }
+    fun glowSteps(color: Color, size: Float, neon: Boolean) = steps(glowRaw(color, px(size, 0.6f), neon, rim))
+    fun glowOff() = steps(off("outerGlow"))
+    private fun reGlow(rim: Float, k: Float = 1f) = glowColor?.let { glowRaw(it, glowPx * k, glowNeon, rim) }
 }
 
 private enum class TextTab(val label: String) { Text("TEXT"), Font("SCHRIFT"), Stroke("RAND"), Shadow("SCHATTEN"), Glow("LEUCHTEN"), Opacity("DECKKRAFT") }
@@ -151,8 +187,8 @@ fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook)
     val v = remember(layer, doc.resolution) { TextValues(layer, doc.resolution) }
     // Schritte werden erst gebaut, wenn sie dran sind: dann zählen die Werte von diesem Moment.
     val now by rememberUpdatedState(v)
-    fun show(s: TextValues.() -> JSONObject) = live.preview { steps(now.s()) }
-    fun take(s: TextValues.() -> JSONObject) = live.commit({ steps(now.s()) })
+    fun show(s: TextValues.() -> JSONArray) = live.preview { now.s() }
+    fun take(s: TextValues.() -> JSONArray) = live.commit({ now.s() })
 
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -186,14 +222,14 @@ fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook)
         ) {
             when (tab) {
                 TextTab.Text -> {
-                    ColorRow(v.look.color) { c -> onLook(v.look.copy(color = c)); take { style("color" to c.hex()) } }
+                    ColorRow(v.look.color) { c -> onLook(v.look.copy(color = c)); take { steps(style("color" to c.hex())) } }
                     val largest = (maxOf(doc.width, doc.height) / 2f).coerceAtLeast(64f)
-                    LabeledSlider("Größe", v.size.coerceIn(8f, largest), 8f..largest, { "${it.roundToInt()} px" }, onChange = { s -> show { sizeStep(s) } }) { s -> take { sizeStep(s) } }
+                    LabeledSlider("Größe", v.size.coerceIn(8f, largest), 8f..largest, { "${it.roundToInt()} px" }, onChange = { s -> show { sizeSteps(s) } }) { s -> take { sizeSteps(s) } }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         IconButton(onClick = onEdit) { Icon(Icons.Outlined.Keyboard, "Text ändern") }
                         @Composable
                         fun StyleChip(on: Boolean, label: String, desc: String, key: String, style: TextStyle, look: TextLook) =
-                            FilterChip(selected = on, onClick = { onLook(look); take { style(key to !on) } }, label = { Text(label, style = style) }, modifier = Modifier.semantics { contentDescription = desc })
+                            FilterChip(selected = on, onClick = { onLook(look); take { steps(style(key to !on)) } }, label = { Text(label, style = style) }, modifier = Modifier.semantics { contentDescription = desc })
                         val base = LocalTextStyle.current
                         val l = v.look
                         StyleChip(l.bold, "F", "Fett", "fauxBold", base.copy(fontWeight = FontWeight.Bold), l.copy(bold = !l.bold))
@@ -202,29 +238,29 @@ fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook)
                         StyleChip(l.strike, "S", "Durchgestrichen", "strikethrough", base.copy(textDecoration = TextDecoration.LineThrough), l.copy(strike = !l.strike))
                     }
                 }
-                TextTab.Font -> FontGrid(v.look.font) { f -> onLook(v.look.copy(font = f)); take { style("font" to f) } }
+                TextTab.Font -> FontGrid(v.look.font) { f -> onLook(v.look.copy(font = f)); take { steps(style("font" to f)) } }
                 TextTab.Stroke -> {
-                    ColorRow(v.strokeColor, onNone = { if (v.stroke != null) take { off("stroke") } }) { c -> take { strokeStep(c, strokeWidth) } }
+                    ColorRow(v.strokeColor, onNone = { if (v.stroke != null) take { strokeOff() } }) { c -> take { strokeSteps(c, strokeWidth) } }
                     fun c() = now.strokeColor ?: Color.Black
-                    LabeledSlider("Stärke", v.strokeWidth, 0f..100f, onChange = { s -> show { strokeStep(c(), s) } }) { s -> take { strokeStep(c(), s) } }
+                    LabeledSlider("Stärke", v.strokeWidth, 0f..100f, onChange = { s -> show { strokeSteps(c(), s) } }) { s -> take { strokeSteps(c(), s) } }
                 }
                 TextTab.Shadow -> {
-                    ColorRow(v.shadowColor, onNone = { if (v.shadow != null) take { off("dropShadow") } }) { c -> take { shadowStep(c, shadowX, shadowY, shadowBlur, shadowOpacity) } }
+                    ColorRow(v.shadowColor, onNone = { if (v.shadow != null) take { shadowOff() } }) { c -> take { shadowSteps(c, shadowX, shadowY, shadowBlur, shadowOpacity) } }
                     @Composable
-                    fun Part(label: String, value: Float, range: ClosedFloatingPointRange<Float>, build: TextValues.(Color, Float) -> JSONObject) =
+                    fun Part(label: String, value: Float, range: ClosedFloatingPointRange<Float>, build: TextValues.(Color, Float) -> JSONArray) =
                         LabeledSlider(label, value, range, onChange = { s -> show { build(shadowColor ?: Color.Black, s) } }) { s -> take { build(shadowColor ?: Color.Black, s) } }
-                    Part("X", v.shadowX, -50f..50f) { c, s -> shadowStep(c, s, shadowY, shadowBlur, shadowOpacity) }
-                    Part("Y", v.shadowY, -50f..50f) { c, s -> shadowStep(c, shadowX, s, shadowBlur, shadowOpacity) }
-                    Part("Unschärfe", v.shadowBlur, 0f..100f) { c, s -> shadowStep(c, shadowX, shadowY, s, shadowOpacity) }
-                    Part("Deckkraft", v.shadowOpacity, 0f..100f) { c, s -> shadowStep(c, shadowX, shadowY, shadowBlur, s) }
+                    Part("X", v.shadowX, -50f..50f) { c, s -> shadowSteps(c, s, shadowY, shadowBlur, shadowOpacity) }
+                    Part("Y", v.shadowY, -50f..50f) { c, s -> shadowSteps(c, shadowX, s, shadowBlur, shadowOpacity) }
+                    Part("Unschärfe", v.shadowBlur, 0f..100f) { c, s -> shadowSteps(c, shadowX, shadowY, s, shadowOpacity) }
+                    Part("Deckkraft", v.shadowOpacity, 0f..100f) { c, s -> shadowSteps(c, shadowX, shadowY, shadowBlur, s) }
                 }
                 TextTab.Glow -> {
-                    ColorRow(v.glowColor, onNone = { if (v.glow != null) take { off("outerGlow") } }) { c -> take { glowStep(c, glowSize, glowNeon) } }
+                    ColorRow(v.glowColor, onNone = { if (v.glow != null) take { glowOff() } }) { c -> take { glowSteps(c, glowSize, glowNeon) } }
                     fun c() = now.glowColor ?: Color(0xFFEC407A)
-                    LabeledSlider("Stärke", v.glowSize, 0f..100f, onChange = { s -> show { glowStep(c(), s, glowNeon) } }) { s -> take { glowStep(c(), s, glowNeon) } }
+                    LabeledSlider("Stärke", v.glowSize, 0f..100f, onChange = { s -> show { glowSteps(c(), s, glowNeon) } }) { s -> take { glowSteps(c(), s, glowNeon) } }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = v.glow != null && !v.glowNeon, onClick = { take { glowStep(c(), glowSize, false) } }, label = { Text("Weich") })
-                        FilterChip(selected = v.glow != null && v.glowNeon, onClick = { take { glowStep(c(), glowSize, true) } }, label = { Text("Neon") })
+                        FilterChip(selected = v.glow != null && !v.glowNeon, onClick = { take { glowSteps(c(), glowSize, false) } }, label = { Text("Weich") })
+                        FilterChip(selected = v.glow != null && v.glowNeon, onClick = { take { glowSteps(c(), glowSize, true) } }, label = { Text("Neon") })
                     }
                 }
                 TextTab.Opacity ->

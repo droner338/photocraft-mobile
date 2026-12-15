@@ -92,7 +92,7 @@ fun Color.hex(): String {
 fun ColorRow(selected: Color?, onNone: (() -> Unit)? = null, onPick: (Color) -> Unit) {
     var picker by remember { mutableStateOf(false) }
     val primary = MaterialTheme.colorScheme.primary
-    fun ring(on: Boolean) = Modifier.size(34.dp).border(if (on) 3.dp else 1.dp, if (on) primary else Color(0x33000000), CircleShape).padding(3.dp).clip(CircleShape)
+    fun ring(on: Boolean) = Modifier.size(34.dp).border(if (on) 3.dp else 1.dp, if (on) primary else Color(0x33000000), CircleShape).padding(if (on) 5.dp else 3.dp).clip(CircleShape)
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         if (onNone != null) {
             Box(ring(selected == null).clickable(onClick = onNone), contentAlignment = Alignment.Center) { Icon(Icons.Outlined.Block, "Aus", Modifier.size(22.dp)) }

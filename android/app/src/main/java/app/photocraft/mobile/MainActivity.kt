@@ -231,6 +231,10 @@ private class Mover {
     var key = ""
     var rotation = 0f
     var scale = 1f
+
+    /** Vergrößerung der ganzen Geste; [ended]: Finger sind weg. */
+    var total = 1f
+    var ended = false
 }
 
 private enum class Tool { View, Crop, Paint, Text, Move }
@@ -415,6 +419,15 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     // Text ziehen, drehen, skalieren: Änderungen sammeln und nacheinander senden; ein gemeinsamer
     // coalesce-Schlüssel macht die ganze Geste zu einem Rückgängig-Schritt. Text bleibt dabei Vektor.
     val mover = remember { Mover() }
+    /** Nach der Geste: Rand, Schatten und Leuchten eines Textes auf die neue Größe bringen. */
+    fun finishMove(id: Long) {
+        val k = mover.total
+        if (!mover.ended || kotlin.math.abs(k - 1f) < 0.004f) return
+        mover.total = 1f
+        val layer = doc?.layers?.firstOrNull { it.id == id && it.text != null } ?: return
+        TextValues(layer, doc!!.resolution, grown = k).growEffects(k, mover.key)?.let { s -> live.commit({ s }) }
+    }
+
     fun pumpMove(id: Long) {
         if (mover.busy) return
         val ix = mover.pending.x.toInt()
@@ -423,11 +436,11 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         val sc = mover.scale
         val turn = kotlin.math.abs(rot) >= 0.3f
         val grow = kotlin.math.abs(sc - 1f) >= 0.004f
-        if (ix == 0 && iy == 0 && !turn && !grow) return
+        if (ix == 0 && iy == 0 && !turn && !grow) return finishMove(id)
         mover.pending -= Offset(ix.toFloat(), iy.toFloat())
         val params = StringBuilder("""{"layer":$id,"dx":$ix,"dy":$iy,"coalesce":"${mover.key}"""")
         if (turn) { params.append(""","rotate":$rot"""); mover.rotation = 0f }
-        if (grow) { params.append(""","scaleX":${sc * 100f},"scaleY":${sc * 100f}"""); mover.scale = 1f }
+        if (grow) { params.append(""","scaleX":${sc * 100f},"scaleY":${sc * 100f}"""); mover.scale = 1f; mover.total *= sc }
         params.append("}")
         mover.busy = true
         runThen("edit.transform", params.toString()) {
@@ -655,6 +668,8 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                     mover.pending = Offset.Zero
                                     mover.rotation = 0f
                                     mover.scale = 1f
+                                    mover.total = 1f
+                                    mover.ended = false
                                 }
                                 var moved = 0f
                                 var picked = false
@@ -765,6 +780,10 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                     if (panning) event.changes.forEach { if (it.positionChanged()) it.consume() }
                                 } while (event.changes.any { it.pressed })
                                 if (drawing) sendStroke()
+                                if (moving != null) {
+                                    mover.ended = true
+                                    pumpMove(moving)
+                                }
                             }
                         }
                         .pointerInput(tool) {
@@ -817,7 +836,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 drawRect(bg, Offset(0f, tl.y), Size(tl.x.coerceAtLeast(0f), br.y - tl.y))
                 drawRect(bg, Offset(br.x, tl.y), Size((size.width - br.x).coerceAtLeast(0f), br.y - tl.y))
             }
-            if (!comparing) framed()?.let { l ->
+            if (!comparing && !live.showing) framed()?.let { l ->
                 val b = view.frame(l.bounds!!)
                 val pink = Color(0xFFD9508A)
                 drawRect(Color.White, b.topLeft, b.size, style = Stroke(3.dp.toPx()))

@@ -103,7 +103,7 @@ fn run_steps(s: &mut Session, steps: Vec<Value>, scale: Option<f64>, key: Option
             scale_keys(&mut params, &keys, k);
         }
         if let (Some(key), Some(m)) = (key, params.as_object_mut()) {
-            m.insert("coalesce".into(), key.into());
+            m.entry("coalesce").or_insert_with(|| key.into());
         }
         s.execute(&id, params).map_err(|e| e.to_string())?;
     }
@@ -120,7 +120,7 @@ pub fn preview(main: &Session, live: &mut Option<Live>, steps: &str) -> Result<I
     live.as_mut().ok_or("Vorschau fehlt")?.render(steps)
 }
 
-/// Führt `steps` im echten Dokument aus, als ein Rückgängig-Schritt. Scheitert ein Schritt, bleibt das Dokument, wie es war.
+/// Führt `steps` im echten Dokument aus, als ein Rückgängig-Schritt (nennt ein Schritt selbst `coalesce`, verschmilzt er mit dieser Reihe). Scheitert ein Schritt, bleibt das Dokument, wie es war.
 pub fn apply(main: &mut Session, steps: &str) -> Result<Image, String> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let steps = parse(steps)?;
