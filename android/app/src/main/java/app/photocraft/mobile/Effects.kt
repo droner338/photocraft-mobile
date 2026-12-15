@@ -102,6 +102,18 @@ val GRAIN_KINDS = listOf(
     },
 )
 
+/** Bildfilter brauchen eine Pixel-Ebene: die gewählte (außer der Zeichnung), sonst die unterste sichtbare (normalerweise das Foto). */
+fun photoLayer(doc: DocInfo): LayerItem? =
+    doc.active?.takeIf { it.kind == "Pixel" && it.visible && it.name != DRAW_LAYER } ?: doc.layers.lastOrNull { it.kind == "Pixel" && it.visible }
+
+/** Schritte eines gemerkten Effekts ([EffectState.snapshot]) für dieses Bild; das Foto muss schon gewählt sein. */
+fun effectSteps(e: JSONObject, doc: DocInfo): List<JSONObject> {
+    val kind = (BLUR_KINDS + GRAIN_KINDS).firstOrNull { it.german == e.getString("kind") } ?: return emptyList()
+    val v = e.getJSONObject("values")
+    val values = kind.sliders.associate { it.key to v.optDouble(it.key, it.default.toDouble()).toFloat() }
+    return kind.build(EffectInput(values, max(doc.width, doc.height).toFloat(), doc.width * doc.height / 1e6f, effectCenter(e)))
+}
+
 /** Auswahl und Reglerwerte des gerade offenen Effekts. */
 class EffectState {
     var kind by mutableStateOf(BLUR_KINDS[0])
@@ -117,23 +129,22 @@ class EffectState {
     fun value(s: EffectSlider) = values["${kind.german}/${s.key}"] ?: s.default
     fun set(s: EffectSlider, v: Float) { values = values + ("${kind.german}/${s.key}" to v) }
 
-    /** Bildfilter brauchen eine Pixel-Ebene: die gewählte (außer der Zeichnung), sonst die unterste sichtbare (normalerweise das Foto). */
-    private fun target(doc: DocInfo): LayerItem? =
-        doc.active?.takeIf { it.kind == "Pixel" && it.visible && it.name != DRAW_LAYER } ?: doc.layers.lastOrNull { it.kind == "Pixel" && it.visible }
+    /** Art, Reglerwerte und Mitte, zum Merken in einer Vorlage. */
+    fun snapshot(): JSONObject = JSONObject().put("kind", kind.german).put("x", center.x.toDouble()).put("y", center.y.toDouble())
+        .put("values", JSONObject().apply { kind.sliders.forEach { put(it.key, value(it).toDouble()) } })
 
     fun steps(doc: DocInfo) = steps(*buildList {
-        val photo = target(doc) ?: error("Es gibt kein sichtbares Bild, auf das der Filter wirken kann.")
+        val photo = photoLayer(doc) ?: error("Es gibt kein sichtbares Bild, auf das der Filter wirken kann.")
         val before = doc.active?.id
         add(step("layer.select", JSONObject().put("layer", photo.id)))
-        val input = EffectInput(kind.sliders.associate { it.key to value(it) }, max(doc.width, doc.height).toFloat(), doc.width * doc.height / 1e6f, center)
-        addAll(kind.build(input))
+        addAll(effectSteps(snapshot(), doc))
         if (before != null && before != photo.id) add(step("layer.select", JSONObject().put("layer", before)))
     }.toTypedArray())
 }
 
 /** Bedienfeld für Blur und Körnung: Art wählen, schieben, mit ✓ übernehmen oder mit ✕ verwerfen. */
 @Composable
-fun EffectPanel(title: String, kinds: List<EffectKind>, state: EffectState, doc: DocInfo, live: LiveEdit, onClose: () -> Unit) {
+fun EffectPanel(title: String, kinds: List<EffectKind>, state: EffectState, doc: DocInfo, live: LiveEdit, onApplied: (JSONObject) -> Unit, onClose: () -> Unit) {
     LaunchedEffect(state.kind, state.center) { live.preview { state.steps(doc) } }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -142,7 +153,10 @@ fun EffectPanel(title: String, kinds: List<EffectKind>, state: EffectState, doc:
                 Text(title, style = MaterialTheme.typography.titleSmall)
                 if (state.kind.centered) Text("Aufs Bild tippen: Mitte setzen", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            IconButton(onClick = { live.commit({ state.steps(doc) }, then = onClose) }, enabled = !live.busy) {
+            IconButton(onClick = { 
+                val used = state.snapshot()
+                live.commit({ state.steps(doc) }) { onApplied(used); onClose() }
+            }, enabled = !live.busy) {
                 if (live.busy) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Outlined.Check, "Übernehmen", tint = MaterialTheme.colorScheme.primary)
             }

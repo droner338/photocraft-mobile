@@ -57,6 +57,8 @@ data class LayerItem(
     val fx: JSONObject? = null,
     /** Lage im Bild (nur Text und eingefügte Bilder). */
     val bounds: Rect? = null,
+    /** Drehung in Grad (nur Text und eingefügte Bilder). */
+    val angle: Float = 0f,
 )
 
 data class DocInfo(
@@ -67,6 +69,8 @@ data class DocInfo(
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val renderMs: Long = 0,
+    /** So viele Schritte lassen sich rückgängig machen. */
+    val past: Int = 0,
 ) {
     val active: LayerItem? get() = layers.firstOrNull { it.active }
 
@@ -89,13 +93,14 @@ data class DocInfo(
                     adjust = l.optJSONObject("adjust"),
                     text = l.optJSONObject("text"),
                     fx = l.optJSONObject("fx"),
+                    angle = l.optDouble("angle", 0.0).toFloat(),
                     bounds = l.optJSONArray("bounds")?.let { b ->
                         fun at(i: Int) = b.getDouble(i).toFloat()
                         Rect(at(0), at(1), at(2), at(3))
                     },
                 )
             }
-            return DocInfo(o.optInt("width"), o.optInt("height"), o.optDouble("resolution", 72.0).toFloat(), layers, o.optBoolean("canUndo"), o.optBoolean("canRedo"), o.optLong("renderMs"))
+            return DocInfo(o.optInt("width"), o.optInt("height"), o.optDouble("resolution", 72.0).toFloat(), layers, o.optBoolean("canUndo"), o.optBoolean("canRedo"), o.optLong("renderMs"), o.optInt("past"))
         }
     }
 }

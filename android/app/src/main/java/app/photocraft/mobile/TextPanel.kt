@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material3.AlertDialog
@@ -182,7 +183,7 @@ private enum class TextTab(val label: String) { Text("TEXT"), Font("SCHRIFT"), S
 
 /** Bedienfeld für die gewählte Textebene. Änderungen sind beim Schieben schon im Bild zu sehen. */
 @Composable
-fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook) -> Unit, onEdit: () -> Unit, onDone: () -> Unit) {
+fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook) -> Unit, onEdit: () -> Unit, onSave: () -> Unit, onDone: () -> Unit) {
     var tab by remember { mutableStateOf(TextTab.Text) }
     val v = remember(layer, doc.resolution) { TextValues(layer, doc.resolution) }
     // Schritte werden erst gebaut, wenn sie dran sind: dann zählen die Werte von diesem Moment.
@@ -213,6 +214,7 @@ fun TextPanel(layer: LayerItem, doc: DocInfo, live: LiveEdit, onLook: (TextLook)
                     }
                 }
             }
+            IconButton(onClick = onSave) { Icon(Icons.Outlined.BookmarkAdd, "Als Vorlage speichern") }
             IconButton(onClick = onDone) { Icon(Icons.Outlined.Check, "Fertig", tint = MaterialTheme.colorScheme.primary) }
         }
         // Feste Höhe, damit das Bild beim Wechseln möglichst nicht springt.

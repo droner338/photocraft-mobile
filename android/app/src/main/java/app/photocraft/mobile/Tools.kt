@@ -250,7 +250,7 @@ val FILTER_ITEMS = listOf(
 private fun num(v: Float, decimals: Int) = if (decimals == 0) v.roundToInt().toString() else "%.${decimals}f".format(java.util.Locale.ROOT, v)
 
 /** Korrekturebene dieser Art: die aktive, sonst die oberste. */
-private fun adjustLayer(item: FilterItem, doc: DocInfo): LayerItem? {
+fun adjustLayer(item: FilterItem, doc: DocInfo): LayerItem? {
     fun LayerItem.fits() = adjust?.optString("kind") == item.kind
     return doc.active?.takeIf { it.fits() } ?: doc.layers.firstOrNull { it.fits() }
 }

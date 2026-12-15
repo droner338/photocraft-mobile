@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 photocraft-engine = { path = "../../photocraft/crates/engine" }
 photocraft-compose = { path = "../../photocraft/crates/compose" }
 jni = "0.21"
+photocraft-io = { path = "../../photocraft/crates/io" }
 photocraft-doc = { path = "../../photocraft/crates/doc" }
 photocraft-color = { path = "../../photocraft/crates/color" }
 photocraft-text = { path = "../../photocraft/crates/text" }

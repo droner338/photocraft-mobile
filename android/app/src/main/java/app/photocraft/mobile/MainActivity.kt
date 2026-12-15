@@ -242,6 +242,7 @@ private enum class Tool { View, Crop, Paint, Text, Move }
 /** Meldung nach dem Speichern über den Download-Knopf (als Popup angezeigt). */
 private const val SAVED_MSG = "saved"
 private const val SHARED_MSG = "shared"
+private const val PRESET_MSG = "Vorlage gespeichert"
 
 /** Oberste Ebene, wenn darauf schon gezeichnet wurde. */
 private fun drawLayer(doc: DocInfo?): LayerItem? = doc?.layers?.firstOrNull()?.takeIf { it.kind == "Pixel" && it.name == DRAW_LAYER && it.visible }
@@ -306,11 +307,22 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     var look by remember { mutableStateOf(TextLook()) }
     val effect = remember { EffectState() }
     var comparing by remember { mutableStateOf(false) }
+    // Vorlagen: offene Auswahl, Speichern- und Bearbeiten-Dialog; dazu, was sich beim Speichern merken lässt.
+    var presets by remember { mutableStateOf<PresetType?>(null) }
+    var presetSave by remember { mutableStateOf<Pair<PresetType, LayerItem?>?>(null) }
+    var presetEdit by remember { mutableStateOf<Preset?>(null) }
+    val applied = remember { mutableStateListOf<AppliedEffect>() }
+    var lastPreset by remember { mutableStateOf<Pair<String, Int>?>(null) } // Vorlage und Stelle im Verlauf
+    var swapping by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { PresetStore.load(context) }
     var showExport by remember { mutableStateOf(false) }
     var bigFile by remember { mutableStateOf<Pair<Uri, Long>?>(null) }
 
     fun adopt(info: DocInfo) {
         doc = info
+        // Rückgängig gemacht: zählt nicht mehr als angewendet.
+        applied.removeAll { it.past > info.past }
+        if ((lastPreset?.second ?: 0) > info.past) lastPreset = null
         if (info.width.toFloat() != view.imageW || info.height.toFloat() != view.imageH) {
             view.imageW = info.width.toFloat()
             view.imageH = info.height.toFloat()
@@ -342,6 +354,32 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     fun closeFilter() {
         if (filterItem?.kind == null) live.cancel()
         filterItem = null
+    }
+
+    /** Filter-Vorlage anwenden. Direkt danach eine andere antippen tauscht sie aus, dieselbe noch einmal nimmt sie weg. */
+    fun applyFilter(p: Preset) {
+        if (live.busy || swapping) return
+        val last = lastPreset?.takeIf { it.second == doc?.past }
+        swapping = true
+        scope.launch {
+            try {
+                if (last != null) adopt(DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.command("edit.undo", "{}") }))
+                if (last?.first != p.id) live.commit({ filterSteps(p, doc!!) }) {
+                    val past = doc?.past ?: 0
+                    presetEffects(p).forEach { applied += AppliedEffect(past, it) }
+                    lastPreset = p.id to past
+                }
+            } catch (t: Throwable) {
+                lastAction = "Fehler: ${germanError(t.message ?: t.toString())}"
+            }
+            swapping = false
+        }
+    }
+
+    fun applyPreset(p: Preset) = when (p.type) {
+        PresetType.Filter -> applyFilter(p)
+        PresetType.Text -> live.commit({ textSteps(p, doc!!) }) { presets = null }
+        PresetType.Logo -> live.commit({ logoSteps(context, p, doc!!) }) { presets = null }
     }
 
     fun sendStroke() {
@@ -384,6 +422,9 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 view.fit()
                 doc = DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.state() })
                 lastAction = ""
+                applied.clear()
+                lastPreset = null
+                presets = null
                 tool = Tool.View
                 tab = Tab.Filter
                 filterItem = null
@@ -529,6 +570,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             live.busy -> {}
             filterItem != null -> closeFilter()
             tool == Tool.Text && doc?.active?.text != null -> deselect()
+            presets != null -> presets = null
             doc?.canUndo == true -> discard.value = true
             else -> close()
         }
@@ -924,7 +966,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint(lastAction) }
             }
             androidx.compose.animation.AnimatedVisibility(
-                visible = lastAction == SAVED_MSG || lastAction == SHARED_MSG,
+                visible = lastAction == SAVED_MSG || lastAction == SHARED_MSG || lastAction == PRESET_MSG,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
                 enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.slideInVertically { it / 2 },
                 exit = androidx.compose.animation.fadeOut(),
@@ -934,7 +976,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(Icons.Outlined.CheckCircle, null, Modifier.size(20.dp), tint = Color(0xFFFFB3D1))
-                    Text(if (lastAction == SHARED_MSG) "Bild geteilt" else "Bild gespeichert", Modifier.padding(start = 8.dp), color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                    Text(when (lastAction) { SHARED_MSG -> "Bild geteilt"; PRESET_MSG -> "Vorlage gespeichert"; else -> "Bild gespeichert" }, Modifier.padding(start = 8.dp), color = Color.White, style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }
@@ -957,21 +999,40 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         run("image.crop", """{"x":$x,"y":$y,"width":$w,"height":$h}""")
                     }) { Text("Freistellen") }
                 }
-                fi != null && fi.effects.isNotEmpty() -> EffectPanel(fi.german, fi.effects, effect, d, live) { filterItem = null }
+                fi != null && fi.effects.isNotEmpty() -> EffectPanel(fi.german, fi.effects, effect, d, live, onApplied = { applied += AppliedEffect(doc?.past ?: 0, it) }) { filterItem = null }
                 fi != null -> FilterPanel(fi, d, run, live) { closeFilter() }
-                tool == Tool.Text && text != null -> TextPanel(text, d, live, onLook = { look = it }, onEdit = { textEdit = text }, onDone = { deselect() })
+                tool == Tool.Text && text != null -> TextPanel(text, d, live, onLook = { look = it }, onEdit = { textEdit = text }, onSave = { presetSave = PresetType.Text to text }, onDone = { deselect() })
+                presets != null -> {
+                    val type = presets!!
+                    // Gespeichert wird das Gewählte, sonst das Oberste dieser Art.
+                    val source = when (type) {
+                        PresetType.Filter -> null
+                        PresetType.Text -> d.layers.firstOrNull { it.text != null && it.bounds != null }
+                        PresetType.Logo -> (listOfNotNull(d.active) + d.layers).firstOrNull { it.text == null && it.bounds != null }
+                    }
+                    PresetPanel(
+                        type, selected = lastPreset?.takeIf { it.second == d.past }?.first, enabled = !live.busy && !swapping,
+                        canSave = if (type == PresetType.Filter) filterParts(d, applied).isNotEmpty() else source != null,
+                        onSave = { presetSave = type to source }, onPick = { applyPreset(it) }, onEdit = { presetEdit = it }, onDone = { presets = null },
+                    )
+                }
                 else -> ToolRow {
                     when (tab) {
-                        Tab.Filter -> FILTER_ITEMS.forEach { f -> ToolItem(f.icon, f.german) {
-                            if (f.effects.isNotEmpty()) effect.open(f.effects)
-                            filterItem = f
-                        } }
+                        Tab.Filter -> {
+                            ToolItem(Icons.Outlined.Bookmarks, "Vorlagen") { presets = PresetType.Filter }
+                            FILTER_ITEMS.forEach { f -> ToolItem(f.icon, f.german) {
+                                if (f.effects.isNotEmpty()) effect.open(f.effects)
+                                filterItem = f
+                            } }
+                        }
                         Tab.Text -> {
                             ToolItem(Icons.Outlined.TextFields, "Neuer Text") { textAt = Offset(d.width / 2f, d.height / 2f) }
+                            ToolItem(Icons.Outlined.Bookmarks, "Vorlage") { presets = PresetType.Text }
                             ToolHint("Text antippen: Farbe, Rand, Schatten, Leuchten · ziehen: verschieben · Griff oder 2 Finger: drehen/Größe")
                         }
                         Tab.Insert -> {
                             ToolItem(Icons.Outlined.AddPhotoAlternate, "Bild / Logo") { placePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                            ToolItem(Icons.Outlined.Bookmarks, "Vorlage") { presets = PresetType.Logo }
                             ToolItem(Icons.Outlined.Layers, "Ebenen") { showLayers = true }
                             ToolHint("Eingefügtes ziehen: verschieben · Griff oder 2 Finger: drehen/Größe")
                         }
@@ -997,6 +1058,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         Modifier.clip(MaterialTheme.shapes.small).clickable {
                             tab = t
                             filterItem = null
+                            presets = null
                             tool = when (t) { Tab.Text -> Tool.Text; Tab.Insert -> Tool.Move; else -> Tool.View }
                         }.padding(horizontal = 10.dp, vertical = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1036,6 +1098,37 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             look.font?.let { p.put("font", it) }
             run("type.create", p.toString())
         }
+    }
+    presetSave?.let { (type, layer) ->
+        val parts = remember(type) { if (type == PresetType.Filter) filterParts(d, applied) else emptyList() }
+        val suggestion = when (type) {
+            PresetType.Filter -> generateSequence(1) { it + 1 }.map { "Filter $it" }.first { PresetStore.find(type, it) == null }
+            PresetType.Text -> layer?.text?.optString("text").orEmpty().trim().lineSequence().first().take(24)
+            PresetType.Logo -> layer?.name.orEmpty().substringBeforeLast('.').take(24)
+        }
+        SavePresetDialog(type, suggestion, parts, onDismiss = { presetSave = null }) { name, chosen ->
+            presetSave = null
+            scope.launch {
+                lastAction = try {
+                    val data = when (type) {
+                        PresetType.Filter -> filterData(chosen)
+                        PresetType.Text -> textData(layer!!, d)
+                        PresetType.Logo -> withContext(Dispatchers.Default) { logoData(context, layer!!, d) }
+                    }
+                    PresetStore.put(context, type, name, data)
+                    PRESET_MSG
+                } catch (t: Throwable) {
+                    "Fehler: ${t.message ?: t}"
+                }
+            }
+        }
+    }
+    presetEdit?.let { p ->
+        fun change(block: () -> Unit) {
+            presetEdit = null
+            runCatching(block).onFailure { lastAction = "Fehler: ${it.message ?: it}" }
+        }
+        EditPresetDialog(p, onDismiss = { presetEdit = null }, onRename = { n -> change { PresetStore.rename(context, p, n) } }, onDelete = { change { PresetStore.delete(context, p) } })
     }
     textEdit?.let { layer ->
         TextInputDialog("Text ändern", layer.text?.optString("text") ?: "", onDismiss = { textEdit = null }) { t ->

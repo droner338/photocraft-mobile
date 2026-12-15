@@ -190,6 +190,7 @@ pub fn state_json(session: &Session, last_render_ms: u128) -> String {
                 "text": text_json(&l.content, doc.resolution_dpi),
                 "fx": fx_json(l),
                 "bounds": bounds_json(l),
+                "angle": angle(&l.content),
             })
         })
         .collect();
@@ -202,6 +203,7 @@ pub fn state_json(session: &Session, last_render_ms: u128) -> String {
         "canUndo": session.is_enabled("edit.undo"),
         "canRedo": session.is_enabled("edit.redo"),
         "renderMs": last_render_ms,
+        "past": st.history.past_len(),
     })
     .to_string()
 }
@@ -256,7 +258,7 @@ fn fx_json(l: &photocraft_doc::Layer) -> serde_json::Value {
             Effect::Stroke(s) if s.common.enabled => ("stroke", serde_json::json!({"color": paint(&s.paint), "size": s.size, "opacity": s.common.opacity * 100.0})),
             Effect::DropShadow(s) if s.common.enabled => (
                 "dropShadow",
-                serde_json::json!({"color": hex(&s.color), "size": s.size, "distance": s.distance, "angle": s.angle, "opacity": s.common.opacity * 100.0}),
+                serde_json::json!({"color": hex(&s.color), "size": s.size, "spread": s.spread * 100.0, "distance": s.distance, "angle": s.angle, "opacity": s.common.opacity * 100.0}),
             ),
             Effect::OuterGlow(g) if g.common.enabled => (
                 "outerGlow",
@@ -269,8 +271,36 @@ fn fx_json(l: &photocraft_doc::Layer) -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
+/// Drehung einer Text- oder eingefügten Ebene in Grad.
+fn angle(content: &photocraft_doc::LayerContent) -> f64 {
+    use photocraft_doc::LayerContent as C;
+    let m = match content {
+        C::Text(t) => t.transform.m,
+        C::Smart(o) => o.transform.m,
+        _ => return 0.0,
+    };
+    f64::from(m[1]).atan2(f64::from(m[0])).to_degrees()
+}
+
+/// Schreibt die Originaldatei einer eingefügten Ebene nach `path` und gibt ihren Dateinamen zurück.
+fn export_embedded(session: &Session, p: &serde_json::Value) -> Result<String, String> {
+    use photocraft_doc::{LayerContent, LayerId, SmartSource};
+    let id = p["layer"].as_u64().ok_or("layer fehlt")?;
+    let path = p["path"].as_str().ok_or("path fehlt")?;
+    let doc = &session.active().ok_or("Kein Dokument geöffnet")?.doc;
+    let layer = doc.layer(LayerId(id)).ok_or("Ebene fehlt")?;
+    let LayerContent::Smart(o) = &layer.content else { return Err("Das ist kein eingefügtes Bild".into()) };
+    let (file_name, bytes) = match &o.source {
+        SmartSource::Embedded { file_name, bytes } => (file_name.clone(), bytes.as_slice()),
+        // Aus einer PSD (auch nach dem Wiederherstellen): die Datei steckt in deren eigenen Datenblöcken.
+        SmartSource::Linked { path } => photocraft_io::linked::embedded_payload(&doc.metadata, path).ok_or("Die Datei dieses Bildes steckt nicht im Dokument")?,
+    };
+    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({"name": file_name}).to_string())
+}
+
 /// Lage einer Text- oder eingefügten Ebene im Bild: `[x0, y0, x1, y1]`.
-fn bounds_json(l: &photocraft_doc::Layer) -> serde_json::Value {
+pub(crate) fn bounds_json(l: &photocraft_doc::Layer) -> serde_json::Value {
     use photocraft_doc::LayerContent as C;
     if !matches!(l.content, C::Text(_) | C::Smart(_)) {
         return serde_json::Value::Null;
@@ -284,6 +314,9 @@ fn bounds_json(l: &photocraft_doc::Layer) -> serde_json::Value {
 /// Führt einen Abfragebefehl aus (z. B. `type.info`) und gibt dessen Ergebnis als JSON zurück, ohne neu zu zeichnen.
 pub fn query(session: &mut Session, id: &str, params: &str) -> Result<String, String> {
     let params: serde_json::Value = if params.trim().is_empty() { serde_json::json!({}) } else { serde_json::from_str(params).map_err(|e| e.to_string())? };
+    if id == "app.exportEmbedded" {
+        return export_embedded(session, &params);
+    }
     session.execute(id, params).map(|v| v.to_string()).map_err(|e| e.to_string())
 }
 

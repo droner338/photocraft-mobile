@@ -3,6 +3,8 @@
 //! Das echte Dokument und sein Verlauf bleiben unberührt, bis die App die Schritte mit [`apply`] übernimmt.
 //! Schritte sind JSON: `[{"id": "filter.blur.gaussianBlur", "params": {…}, "px": ["radius"]}, …]`.
 //! `px` nennt die Parameter in Bildpunkten; sie werden auf die Größe der Kopie umgerechnet.
+//! `app.place` (siehe [`place`]) setzt die gewählte Ebene an ihren Platz; muss sie dafür schrumpfen,
+//! schrumpfen die in `fit` genannten Parameter der folgenden Schritte mit.
 
 use std::sync::Arc;
 
@@ -91,16 +93,72 @@ impl Live {
     }
 }
 
+/// Dreht die gewählte Ebene um `rotate` Grad, bringt sie auf `width` (Anteil der kurzen Bildseite, optional),
+/// verkleinert sie, falls sie nicht ins Bild passt, und rückt sie an ihren Platz.
+/// `x`/`y`: `["start"|"center"|"end", Abstand]`, Abstand von der Kante bzw. der Bildmitte als Anteil der kurzen Seite.
+/// Ergebnis: um wie viel sie schrumpfen musste (1 = gar nicht).
+fn place(s: &mut Session, p: &Value, key: Option<&str>) -> Result<f64, String> {
+    fn measure(s: &Session) -> Result<([f64; 4], f64, f64), String> {
+        let st = s.active().ok_or("Kein Dokument geöffnet")?;
+        let layer = st.active_layer().and_then(|id| st.doc.layer(id)).ok_or("Keine Ebene gewählt")?;
+        let b: Vec<f64> = serde_json::from_value(crate::engine::bounds_json(layer)).map_err(|_| "Die Ebene ist leer")?;
+        Ok((b.try_into().map_err(|_| "Die Ebene ist leer")?, f64::from(st.doc.size.width), f64::from(st.doc.size.height)))
+    }
+    let transform = |s: &mut Session, mut v: Value| {
+        if let Some(key) = key {
+            v["coalesce"] = key.into();
+        }
+        s.execute("edit.transform", v).map(|_| ()).map_err(|e| e.to_string())
+    };
+    let rotate = p["rotate"].as_f64().unwrap_or(0.0);
+    if rotate.abs() > 0.05 {
+        transform(s, serde_json::json!({"rotate": rotate}))?;
+    }
+    let (b, w, h) = measure(s)?;
+    let side = w.min(h);
+    let (bw, bh) = ((b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0));
+    let want = p["width"].as_f64().map_or(1.0, |share| share * side / bw);
+    let fit = (w / (bw * want)).min(h / (bh * want)).min(1.0);
+    let k = want * fit;
+    if (k - 1.0).abs() > 0.002 {
+        transform(s, serde_json::json!({"scaleX": k * 100.0, "scaleY": k * 100.0}))?;
+    }
+    let (b, ..) = measure(s)?;
+    let shift = |v: &Value, lo: f64, hi: f64, len: f64| {
+        let d = v[1].as_f64().unwrap_or(0.0) * side;
+        let to = match v[0].as_str() {
+            Some("start") => d,
+            Some("end") => len - d - (hi - lo),
+            _ => len / 2.0 + d - (hi - lo) / 2.0,
+        };
+        // Musste sie schrumpfen, füllt sie das Bild fast aus: dann nicht über den Rand schieben.
+        let to = if fit < 1.0 { to.min(len - (hi - lo)).max(0.0) } else { to };
+        (to - lo).round()
+    };
+    let (dx, dy) = (shift(&p["x"], b[0], b[2], w), shift(&p["y"], b[1], b[3], h));
+    if dx != 0.0 || dy != 0.0 {
+        transform(s, serde_json::json!({"dx": dx, "dy": dy}))?;
+    }
+    Ok(fit)
+}
+
 fn run_steps(s: &mut Session, steps: Vec<Value>, scale: Option<f64>, key: Option<&str>) -> Result<(), String> {
+    let mut fitted = 1.0;
     for mut step in steps {
         let id = step["id"].as_str().ok_or("Schritt ohne id")?.to_string();
         let mut params = step["params"].take();
         if params.is_null() {
             params = serde_json::json!({});
         }
-        if let (Some(k), Some(px)) = (scale, step["px"].as_array()) {
-            let keys: Vec<&str> = px.iter().filter_map(Value::as_str).collect();
-            scale_keys(&mut params, &keys, k);
+        for (k, list) in [(scale.unwrap_or(1.0), &step["px"]), (fitted, &step["fit"])] {
+            if let (true, Some(list)) = (k != 1.0, list.as_array()) {
+                let keys: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+                scale_keys(&mut params, &keys, k);
+            }
+        }
+        if id == "app.place" {
+            fitted = place(s, &params, key)?;
+            continue;
         }
         if let (Some(key), Some(m)) = (key, params.as_object_mut()) {
             m.entry("coalesce").or_insert_with(|| key.into());
