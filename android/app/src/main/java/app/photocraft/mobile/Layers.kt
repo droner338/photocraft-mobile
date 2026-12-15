@@ -59,9 +59,26 @@ data class LayerItem(
     val bounds: Rect? = null,
     /** Drehung in Grad (nur Text und eingefügte Bilder). */
     val angle: Float = 0f,
+    /** Diese Ebene gehört zur Filter-Vorlage [PresetMark.id]. */
+    val preset: PresetMark? = null,
+    /** Effektebene, deren Effekte im vollen Bild noch nicht gerechnet sind (siehe `stage.rs`). */
+    val open: Boolean = false,
 ) {
     /** Name für die Anzeige, ohne das Rezept der Effektebene. */
     val title get() = if (name.startsWith(FX_LAYER)) "Effekte" else name
+}
+
+/**
+ * Vorlage und ihre Stärke in Prozent. Steht unsichtbar hinter dem Namen einer Ebene, die von ihr kommt:
+ * So stimmt sie auch nach Rückgängig, Wiederholen und Wiederherstellen.
+ */
+data class PresetMark(val id: String, val strength: Int) {
+    override fun toString() = "$SEPARATOR$id$SEPARATOR$strength"
+
+    companion object {
+        const val SEPARATOR = '\u2063'
+        fun of(parts: List<String>): PresetMark? = if (parts.size == 3) parts[2].toIntOrNull()?.let { PresetMark(parts[1], it) } else null
+    }
 }
 
 data class DocInfo(
@@ -83,9 +100,14 @@ data class DocInfo(
             val arr = o.optJSONArray("layers") ?: JSONArray()
             val layers = (0 until arr.length()).map { i ->
                 val l = arr.getJSONObject(i)
+                val raw = l.getString("name")
+                val open = raw.startsWith(FX_LAYER) && raw.endsWith(" ")
+                val parts = (if (open) raw.trimEnd() else raw).split(PresetMark.SEPARATOR)
                 LayerItem(
                     id = l.getLong("id"),
-                    name = l.getString("name"),
+                    name = parts[0],
+                    preset = PresetMark.of(parts),
+                    open = open,
                     kind = l.getString("kind"),
                     depth = l.getInt("depth"),
                     visible = l.getBoolean("visible"),

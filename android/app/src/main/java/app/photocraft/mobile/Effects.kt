@@ -178,8 +178,11 @@ fun restoreActive(doc: DocInfo): JSONObject? {
     return if (a == null || a == fxLayer(doc) || a == lookLayer(doc)) photoLayer(doc)?.let { select(it.id) } else select(a.id)
 }
 
-/** Baut die Effektebene nach [recipe] neu auf; danach ist sie (oder ohne Effekte das Foto) gewählt. */
-fun fxSteps(doc: DocInfo, recipe: List<JSONObject>): List<JSONObject> = buildList {
+/**
+ * Baut die Effektebene nach [recipe] neu auf; danach ist sie (oder ohne Effekte das Foto) gewählt.
+ * Mit "bake" markierte Schritte darf die Brücke bei großen Bildern im vollen Bild später nachholen.
+ */
+fun fxSteps(doc: DocInfo, recipe: List<JSONObject>, mark: PresetMark? = null): List<JSONObject> = buildList {
     val photo = photo(doc)
     fxLayer(doc)?.let { add(step("layer.delete", JSONObject().put("layer", it.id))) }
     add(step("layer.setProps", JSONObject().put("layer", photo.id).put("visible", true)))
@@ -187,8 +190,8 @@ fun fxSteps(doc: DocInfo, recipe: List<JSONObject>): List<JSONObject> = buildLis
     val on = recipe.map { it to effectSteps(it, doc) }.filter { it.second.isNotEmpty() }.sortedBy { EFFECT_KINDS.indexOf(kindOf(it.first)) }
     if (on.isEmpty()) return@buildList
     add(step("layer.duplicate", JSONObject().put("layer", photo.id)))
-    on.forEach { addAll(it.second) }
-    add(step("layer.setProps", JSONObject().put("name", FX_LAYER + JSONArray(on.map { it.first }))))
+    on.forEach { (_, s) -> s.forEach { add(it.put("bake", true)) } }
+    add(step("layer.setProps", JSONObject().put("name", FX_LAYER + JSONArray(on.map { it.first }) + (mark ?: ""))))
     add(step("layer.setProps", JSONObject().put("layer", photo.id).put("visible", false)))
 }
 
@@ -281,7 +284,7 @@ class EffectState {
     private fun change(kind: EffectKind, doc: DocInfo, values: Map<String, Float>, center: Offset): JSONArray {
         val others = recipe(doc).filter { it.getString("kind") != kind.german }
         val on = values.getValue(kind.sliders[0].key) > 0f
-        return steps(*fxSteps(doc, if (on) others + recipeEntry(kind.german, values, center) else others).toTypedArray(), restoreActive(doc))
+        return steps(*fxSteps(doc, if (on) others + recipeEntry(kind.german, values, center) else others, fxLayer(doc)?.preset).toTypedArray(), restoreActive(doc))
     }
 
     private fun values(kind: EffectKind, doc: DocInfo) = kind.sliders.associate { it.key to value(kind, it, doc) }

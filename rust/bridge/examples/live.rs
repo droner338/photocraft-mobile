@@ -1,5 +1,5 @@
 //! PC-Test: Live-Vorschau, Blur-Arten, Text-Effekte, ein Rückgängig-Schritt pro Übernahme.
-use photocraft_android::{engine, live};
+use photocraft_android::{engine, stage::Stage};
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -26,7 +26,7 @@ fn main() {
     engine::command(&mut s, "layer.newAdjustmentLayer.vibrance", "{}").unwrap();
     println!("Blur bei aktiver Korrekturebene: {:?}", engine::command(&mut s, "filter.blur.gaussianBlur", r#"{"radius":3}"#).err());
 
-    let mut lv = None;
+    let mut stage = Stage::default();
     let sel = json!({"id":"layer.select","params":{"layer":photo}});
     let w = orig.width as f64;
     let kinds: Vec<(&str, Vec<Value>)> = vec![
@@ -48,16 +48,16 @@ fn main() {
         all.extend(steps.clone());
         let js = Value::from(all).to_string();
         let t = Instant::now();
-        let p = live::preview(&s, &mut lv, &js);
+        let p = stage.preview(&s, &js);
         let t1 = t.elapsed().as_millis();
         let t = Instant::now();
-        let p2 = live::preview(&s, &mut lv, &js);
+        let p2 = stage.preview(&s, &js);
         let t2 = t.elapsed().as_millis();
         let _ = p2;
         match p { Ok(i) => save(&format!("{out}/{n}-v.png"), &i), Err(e) => println!("{n} Vorschau: {e}") }
         let before = s.active().unwrap().doc.clone();
         let t = Instant::now();
-        let r = live::apply(&mut s, &js);
+        let r = stage.apply(&mut s, &js).map(|f| f.image);
         let t3 = t.elapsed().as_millis();
         match r { Ok(i) => save(&format!("{out}/{n}-e.png"), &i), Err(e) => println!("{n} echt: {e}") }
         engine::command(&mut s, "edit.undo", "{}").unwrap();
@@ -67,13 +67,13 @@ fn main() {
     // b) Korrektur: neue Ebene + Wert in einem Schritt
     let js = json!([{"id":"layer.newAdjustmentLayer.blackWhite","params":{"name":"SW"}}]).to_string();
     let t = Instant::now();
-    live::preview(&s, &mut lv, &js).unwrap();
+    stage.preview(&s, &js).unwrap();
     println!("SW Vorschau {} ms", t.elapsed().as_millis());
     let js = json!([{"id":"layer.newAdjustmentLayer.brightnessContrast","params":{"name":"H"}},{"id":"layer.setAdjustment","params":{"brightness":80}}]).to_string();
-    save(&format!("{out}/hell-v.png"), &live::preview(&s, &mut lv, &js).unwrap());
+    save(&format!("{out}/hell-v.png"), &stage.preview(&s, &js).unwrap());
     let before = s.active().unwrap().doc.clone();
     let t = Instant::now();
-    live::apply(&mut s, &js).unwrap();
+    stage.apply(&mut s, &js).map(|f| f.image).unwrap();
     println!("Helligkeit echt {} ms", t.elapsed().as_millis());
     println!("adjust: {}", state(&s)["layers"].as_array().unwrap().iter().find(|l| l["active"] == true).unwrap()["adjust"]);
     engine::command(&mut s, "edit.undo", "{}").unwrap();
@@ -89,24 +89,24 @@ fn main() {
         {"id":"layer.layerStyle.outerGlow","params":{"layer":id,"size":px*0.3,"spread":20,"color":"#ffee00","opacity":90},"px":["size"]}
     ]).to_string();
     let t = Instant::now();
-    save(&format!("{out}/text-v.png"), &live::preview(&s, &mut lv, &steps).unwrap());
+    save(&format!("{out}/text-v.png"), &stage.preview(&s, &steps).unwrap());
     let t1 = t.elapsed().as_millis();
     let t = Instant::now();
-    live::preview(&s, &mut lv, &steps).unwrap();
+    stage.preview(&s, &steps).unwrap();
     let t2 = t.elapsed().as_millis();
     let before = s.active().unwrap().doc.clone();
     let t = Instant::now();
-    save(&format!("{out}/text-e.png"), &live::apply(&mut s, &steps).unwrap());
+    save(&format!("{out}/text-e.png"), &stage.apply(&mut s, &steps).map(|f| f.image).unwrap());
     println!("Text-Effekte: Vorschau {t1}/{t2} ms, echt+png {} ms", t.elapsed().as_millis());
     engine::command(&mut s, "edit.undo", "{}").unwrap();
     println!("ein Schritt: {}", std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc));
-    live::apply(&mut s, &steps).unwrap();
+    stage.apply(&mut s, &steps).map(|f| f.image).unwrap();
     let edit = json!([{"id":"type.edit","params":{"layer":id,"text":"Hallo","runs":[{"start":0,"end":5,"size":px*72.0/st["resolution"].as_f64().unwrap()*1.5,"color":"#00ff00"}]}}]).to_string();
-    save(&format!("{out}/size-v.png"), &live::preview(&s, &mut lv, &edit).unwrap());
-    save(&format!("{out}/size-e.png"), &live::apply(&mut s, &edit).unwrap());
+    save(&format!("{out}/size-v.png"), &stage.preview(&s, &edit).unwrap());
+    save(&format!("{out}/size-e.png"), &stage.apply(&mut s, &edit).map(|f| f.image).unwrap());
     let l = state(&s)["layers"].as_array().unwrap().iter().find(|l| l["id"] == id).unwrap().clone();
     println!("Ebene: {l}");
-    live::apply(&mut s, &json!([{"id":"layer.layerStyle.stroke","params":{"layer":id,"enabled":false}}]).to_string()).unwrap();
+    stage.apply(&mut s, &json!([{"id":"layer.layerStyle.stroke","params":{"layer":id,"enabled":false}}]).to_string()).map(|f| f.image).unwrap();
     println!("ohne Rand: {}", state(&s)["layers"].as_array().unwrap().iter().find(|l| l["id"] == id).unwrap()["fx"]);
     save(&format!("{out}/rand-aus.png"), &engine::render_rgba(&s.active().unwrap().doc).unwrap().reduced(1000));
 }

@@ -14,8 +14,11 @@ use serde_json::Value;
 
 use crate::engine::{Image, render_rgba};
 
+/// So beginnt der Name der Effektebene.
+pub(crate) const FX_LAYER: &str = "Effekte [";
+
 /// Längste Seite der Vorschau (etwa die Bildschirmbreite eines Handys).
-const MAX_SIDE: u32 = 1280;
+pub(crate) const MAX_SIDE: u32 = 1280;
 
 /// Verkleinerte Kopie des Dokuments, gültig solange das Original unverändert ist.
 pub struct Live {
@@ -25,7 +28,7 @@ pub struct Live {
     scale: f64,
 }
 
-fn parse(steps: &str) -> Result<Vec<Value>, String> {
+pub(crate) fn parse(steps: &str) -> Result<Vec<Value>, String> {
     serde_json::from_str(steps).map_err(|e| e.to_string())
 }
 
@@ -44,53 +47,61 @@ fn scale_keys(v: &mut Value, keys: &[&str], k: f64) {
     }
 }
 
+/// Parameter in Bildpunkten bei Befehlen, die sie nicht selbst in `px` nennen.
+fn px_of(id: &str) -> &'static [&'static str] {
+    match id {
+        "type.create" => &["x", "y", "size"],
+        "paint.stroke" => &["size"],
+        "edit.transform" => &["dx", "dy"],
+        _ if id.starts_with("layer.layerStyle.") => &["size", "distance"],
+        _ => &[],
+    }
+}
+
 impl Live {
-    fn build(main: &Session, max_side: u32) -> Result<Self, String> {
-        let st = main.active().ok_or("Kein Dokument geöffnet")?;
-        let (source, active) = (st.doc.clone(), st.active_layer());
-        let fresh = |doc: Document| {
-            let mut s = Session::new();
-            s.add_document(doc, None);
-            s
+    /// Verkleinert `from` auf höchstens `max_side`. `scale`: Größe von `from` im Verhältnis zum Original `source`.
+    pub(crate) fn build(from: &Document, source: Arc<Document>, active: Option<LayerId>, max_side: u32, mut scale: f64) -> Result<Self, String> {
+        let side = from.size.width.max(from.size.height).max(1);
+        let doc = if side > max_side {
+            let k = f64::from(max_side) / f64::from(side);
+            scale *= k;
+            shrunk(from, k)?
+        } else {
+            Document::clone(from)
         };
-        let mut doc = Document::clone(&source);
-        doc.id = DocId::fresh();
-        let (w, h) = (doc.size.width, doc.size.height);
         let mut session = fresh(doc);
-        let side = w.max(h).max(1);
-        let mut scale = 1.0;
-        if side > max_side {
-            scale = f64::from(max_side) / f64::from(side);
-            let params = serde_json::json!({
-                "width": (f64::from(w) * scale).round().max(1.0),
-                "height": (f64::from(h) * scale).round().max(1.0),
-                "resample": "bilinear",
-            });
-            session.execute("image.imageSize", params).map_err(|e| e.to_string())?;
-            // Neue Sitzung ohne Verlauf, damit die großen Bilddaten nicht festgehalten werden.
-            let small = Document::clone(&session.active().ok_or("Vorschau fehlt")?.doc);
-            session = fresh(small);
-        }
-        if let Some(st) = session.active_mut() {
-            st.set_active_layer(active);
-        }
+        session.set_active_layer(active);
         Ok(Live { source, active, session, scale })
     }
 
-    fn fits(&self, main: &Session) -> bool {
+    pub(crate) fn fits(&self, main: &Session) -> bool {
         main.active().is_some_and(|st| Arc::ptr_eq(&st.doc, &self.source) && st.active_layer() == self.active)
     }
 
-    fn render(&mut self, steps: Vec<Value>) -> Result<Image, String> {
+    pub(crate) fn render(&mut self, steps: Vec<Value>) -> Result<Image, String> {
         while self.session.is_enabled("edit.undo") {
             self.session.execute("edit.undo", serde_json::json!({})).map_err(|e| e.to_string())?;
         }
-        if let Some(st) = self.session.active_mut() {
-            st.set_active_layer(self.active);
-        }
-        run_steps(&mut self.session, steps, Some(self.scale), None)?;
+        self.session.set_active_layer(self.active);
+        run_steps(&mut self.session, steps, Some(self.scale), None, None)?;
         render_rgba(&self.session.active().ok_or("Vorschau fehlt")?.doc)
     }
+}
+
+/// Eigene Sitzung nur für dieses Dokument.
+pub(crate) fn fresh(mut doc: Document) -> Session {
+    doc.id = DocId::fresh();
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    s
+}
+
+/// Auf das `k`-Fache verkleinerte Kopie, ohne Verlauf (der hielte die großen Bilddaten fest).
+pub(crate) fn shrunk(doc: &Document, k: f64) -> Result<Document, String> {
+    let to = |v: u32| (f64::from(v) * k).round().max(1.0);
+    let mut s = fresh(Document::clone(doc));
+    execute(&mut s, "image.imageSize", serde_json::json!({"width": to(doc.size.width), "height": to(doc.size.height), "resample": "bilinear"}))?;
+    Ok(Document::clone(&s.active().ok_or("Vorschau fehlt")?.doc))
 }
 
 /// Dreht die gewählte Ebene um `rotate` Grad, bringt sie auf `width` (Anteil der kurzen Bildseite, optional),
@@ -142,13 +153,41 @@ fn place(s: &mut Session, p: &Value, key: Option<&str>) -> Result<f64, String> {
     Ok(fit)
 }
 
-fn run_steps(s: &mut Session, steps: Vec<Value>, scale: Option<f64>, key: Option<&str>) -> Result<(), String> {
+/// Führt die Schritte aus; Längen in Bildpunkten werden mit `scale` umgerechnet.
+/// Mit `later` werden Schritte mit `"bake": true` nicht ausgeführt, sondern mit ihrer Ebene dort gesammelt, und die
+/// Effektebene bekommt ein Leerzeichen ans Ende ihres Namens: Ihre Bildpunkte fehlen noch.
+pub(crate) fn run_steps(s: &mut Session, steps: Vec<Value>, scale: Option<f64>, key: Option<&str>, mut later: Option<&mut Vec<(u64, Value)>>) -> Result<(), String> {
     let mut fitted = 1.0;
     for mut step in steps {
         let id = step["id"].as_str().ok_or("Schritt ohne id")?.to_string();
         let mut params = step["params"].take();
         if params.is_null() {
             params = serde_json::json!({});
+        }
+        if let Some(later) = later.as_mut() {
+            if step["bake"] == true {
+                let layer = s.active().and_then(|st| st.active_layer()).ok_or("Keine Ebene gewählt")?;
+                later.push((layer.0, serde_json::json!({"id": id, "params": params, "px": step["px"]})));
+                continue;
+            }
+            if let (false, "layer.setProps", Some(name)) = (later.is_empty(), id.as_str(), params["name"].as_str()) {
+                if name.starts_with(FX_LAYER) && !name.ends_with(' ') {
+                    params["name"] = format!("{name} ").into();
+                }
+            }
+        }
+        if let Some(k) = scale.filter(|k| *k != 1.0) {
+            let own: Vec<&str> = step["px"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let rest: Vec<&str> = px_of(&id).iter().copied().filter(|n| !own.contains(n)).collect();
+            scale_keys(&mut params, &rest, k);
+            if id == "paint.stroke" {
+                // Punkte sind [x, y, Druck].
+                for p in params["points"].as_array_mut().into_iter().flatten() {
+                    for v in p.as_array_mut().into_iter().flatten().take(2) {
+                        *v = Value::from(v.as_f64().unwrap_or(0.0) * k);
+                    }
+                }
+            }
         }
         for (k, list) in [(scale.unwrap_or(1.0), &step["px"]), (fitted, &step["fit"])] {
             if let (true, Some(list)) = (k != 1.0, list.as_array()) {
@@ -199,7 +238,7 @@ fn purge() {
 
 /// Führt einen Befehl aus. Lehnt die Engine ihn wegen zu wenig Arbeitsspeicher ab, versucht sie es mit
 /// immer weniger Rechenkernen: Jeder Kern braucht eigenen Platz. Das dauert länger, gelingt aber.
-fn execute(s: &mut Session, id: &str, params: Value) -> Result<(), String> {
+pub(crate) fn execute(s: &mut Session, id: &str, params: Value) -> Result<(), String> {
     let refused = |e: &str| e.contains("not enough working memory");
     let mut result = s.execute(id, params.clone()).map(|_| ()).map_err(|e| e.to_string());
     for threads in [0, 4, 2, 1] {
@@ -217,37 +256,15 @@ fn execute(s: &mut Session, id: &str, params: Value) -> Result<(), String> {
     result
 }
 
-/// Zeigt, wie das Bild nach `steps` aussähe. `live` wird bei Bedarf (neu) aufgebaut.
-pub fn preview(main: &Session, live: &mut Option<Live>, steps: &str) -> Result<Image, String> {
-    let steps = parse(steps)?;
-    if !live.as_ref().is_some_and(|l| l.fits(main)) {
-        *live = None;
-        *live = Some(Live::build(main, MAX_SIDE)?);
-    }
-    live.as_mut().ok_or("Vorschau fehlt")?.render(steps)
-}
-
-/// Kleines Bild vom Ergebnis der `steps`, für die Kacheln der Filterauswahl.
-pub fn thumb(main: &Session, live: &mut Option<Live>, steps: &str, side: u32) -> Result<Image, String> {
-    let steps = parse(steps)?;
-    if !live.as_ref().is_some_and(|l| l.fits(main)) {
-        *live = None;
-        *live = Some(Live::build(main, side)?);
-    }
-    live.as_mut().ok_or("Vorschau fehlt")?.render(steps)
-}
-
-/// Führt `steps` im echten Dokument aus, als ein Rückgängig-Schritt (nennt ein Schritt selbst `coalesce`, verschmilzt er mit dieser Reihe). Scheitert ein Schritt, bleibt das Dokument, wie es war.
-pub fn apply(main: &mut Session, steps: &str) -> Result<Image, String> {
+/// Führt `steps` im echten Dokument aus, als ein Rückgängig-Schritt (nennt ein Schritt selbst `coalesce`, verschmilzt er mit dieser Reihe).
+/// Scheitert ein Schritt, bleibt das Dokument, wie es war. `later` siehe [`run_steps`].
+pub(crate) fn apply(main: &mut Session, steps: Vec<Value>, later: Option<&mut Vec<(u64, Value)>>) -> Result<(), String> {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let steps = parse(steps)?;
     let key = format!("apply-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let before = main.active().map(|st| st.doc.clone()).ok_or("Kein Dokument geöffnet")?;
-    if let Err(e) = run_steps(main, steps, None, Some(&key)) {
-        if main.active().is_some_and(|st| !Arc::ptr_eq(&st.doc, &before)) {
-            let _ = main.execute("edit.undo", serde_json::json!({}));
-        }
-        return Err(e);
+    let result = run_steps(main, steps, None, Some(&key), later);
+    if result.is_err() && main.active().is_some_and(|st| !Arc::ptr_eq(&st.doc, &before)) {
+        let _ = main.execute("edit.undo", serde_json::json!({}));
     }
-    render_rgba(&main.active().ok_or("Kein Dokument geöffnet")?.doc)
+    result
 }

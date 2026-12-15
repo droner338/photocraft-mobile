@@ -1,5 +1,5 @@
 //! PC-Test: Text- und Logo-Vorlage auf verschiedenen Bildgrößen setzen; ein Rückgängig nimmt alles zurück.
-use photocraft_android::{engine, live};
+use photocraft_android::{engine, stage::Stage};
 use serde_json::{Value, json};
 
 fn layers(s: &photocraft_engine::Session) -> Value {
@@ -12,6 +12,7 @@ fn main() {
         let png = format!("{}/leer-{n}.png", a[2]);
         image::save_buffer(&png, &vec![90u8; (w * h * 3) as usize], w, h, image::ExtendedColorType::Rgb8).unwrap();
         let mut s = photocraft_engine::Session::new();
+        let mut stage = Stage::default();
         engine::open_and_render(&mut s, "leer.png", &std::fs::read(&png).unwrap()).unwrap();
         let st = layers(&s);
         let (side, dpi) = (f64::from(w.min(h)), st["resolution"].as_f64().unwrap());
@@ -24,7 +25,7 @@ fn main() {
             {"id":"layer.layerStyle.stroke","params":{"color":"#d9508a","size":em*0.06,"position":"outside","opacity":100},"fit":["size"]},
             {"id":"layer.setProps","params":{"opacity":0.7}}
         ]).to_string();
-        live::apply(&mut s, &text).unwrap();
+        stage.apply(&mut s, &text).map(|f| f.image).unwrap();
         println!("{n} text {} past {}", layers(&s)["layers"][0], layers(&s)["past"]);
         let t = std::time::Instant::now();
         let logo = json!([
@@ -32,19 +33,21 @@ fn main() {
             {"id":"app.place","params":{"rotate":20.0,"width":0.25,"x":["start",0.03],"y":["center",-0.2]}},
             {"id":"layer.setProps","params":{"opacity":0.5}}
         ]).to_string();
-        let img = live::apply(&mut s, &logo).unwrap().reduced(700);
+        let img = stage.apply(&mut s, &logo).map(|f| f.image).unwrap().reduced(700);
         let top = layers(&s)["layers"][0].clone();
         println!("{n} logo {top} past {} {:?}", layers(&s)["past"], t.elapsed());
         image::save_buffer(format!("{}/preset-{n}.png", a[2]), &img.rgba, img.width, img.height, image::ExtendedColorType::Rgba8).unwrap();
         println!("{}", engine::query(&mut s, "app.exportEmbedded", &json!({"layer":top["id"],"path":format!("{}/zurueck.png", a[2])}).to_string()).unwrap());
         assert_eq!(std::fs::read(&a[1]).unwrap(), std::fs::read(format!("{}/zurueck.png", a[2])).unwrap());
-        engine::query(&mut s, "file.saveACopy", &json!({"path": format!("{}/logo-{n}.psd", a[2])}).to_string()).unwrap();
-        // Aus der wieder geöffneten PSD muss dieselbe Datei herauskommen.
+        for ext in ["psd", "pcraft"] {
+        engine::query(&mut s, "file.saveACopy", &json!({"path": format!("{}/logo-{n}.{ext}", a[2])}).to_string()).unwrap();
+        // Aus der wieder geöffneten PSD oder Zwischensicherung muss dieselbe Datei herauskommen.
         let mut again = photocraft_engine::Session::new();
-        engine::open_and_render(&mut again, "logo.psd", &std::fs::read(format!("{}/logo-{n}.psd", a[2])).unwrap()).unwrap();
+        engine::open_and_render(&mut again, &format!("logo.{ext}"), &std::fs::read(format!("{}/logo-{n}.{ext}", a[2])).unwrap()).unwrap();
         let id = layers(&again)["layers"][0]["id"].clone();
         engine::query(&mut again, "app.exportEmbedded", &json!({"layer":id,"path":format!("{}/psd.png", a[2])}).to_string()).unwrap();
         assert_eq!(std::fs::read(&a[1]).unwrap(), std::fs::read(format!("{}/psd.png", a[2])).unwrap());
+        }
         engine::command(&mut s, "edit.undo", "{}").unwrap();
         assert_eq!(layers(&s)["layers"].as_array().unwrap().len(), 2, "ein Rückgängig entfernt das Logo");
         engine::command(&mut s, "edit.undo", "{}").unwrap();

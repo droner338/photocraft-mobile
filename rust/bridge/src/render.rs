@@ -11,6 +11,7 @@ use bytemuck::{Pod, Zeroable};
 use ndk::native_window::NativeWindow;
 
 use crate::engine::Image;
+use crate::stage::{Detail, Frame};
 
 /// Befehle an den Render-Thread.
 pub enum Cmd {
@@ -21,7 +22,10 @@ pub enum Cmd {
     Resize(u32, u32),
     /// Bildpunkt (x, y) erscheint auf dem Schirm bei (x·scale + ox, y·scale + oy).
     View { scale: f32, ox: f32, oy: f32 },
-    Image(Image),
+    /// Neues Bild; ist es kleiner als das Dokument, wird es auf dessen Größe gezogen.
+    Image(Frame),
+    /// Scharfer Ausschnitt über dem Bild; gilt bis zum nächsten Bild oder Teil-Update.
+    Detail(Option<Detail>),
     /// Ersetzt einen Bereich des aktuellen Bildes.
     Patch(crate::engine::Patch),
     /// Vorschau (beliebige Auflösung), über die ganze Bildfläche gezogen; `None` = wegnehmen.
@@ -107,6 +111,7 @@ struct Renderer {
     view: ViewUniform,
     tiles: Vec<Tile>,
     pending_image: Option<Image>,
+    detail: Option<Tile>,
     /// Größe des aktuellen Bildes in Bildpunkten.
     image_size: (u32, u32),
     preview: Option<Tile>,
@@ -150,6 +155,7 @@ impl Renderer {
             view: ViewUniform { viewport: [1.0, 1.0], scale: 1.0, _pad0: 0.0, offset: [0.0, 0.0], _pad1: [0.0; 2] },
             tiles: Vec::new(),
             pending_image: None,
+            detail: None,
             image_size: (1, 1),
             preview: None,
             pending_original: None,
@@ -223,13 +229,16 @@ impl Renderer {
                 }
             }
             Cmd::Image(img) => {
-                self.image_size = (img.width, img.height);
+                self.image_size = img.full;
                 self.preview = None;
-                self.pending_image = Some(img);
+                self.pending_image = Some(img.image);
                 self.upload();
+                self.set_detail(img.detail);
             }
+            Cmd::Detail(d) => self.set_detail(d),
             Cmd::Patch(p) => {
                 self.preview = None;
+                self.detail = None;
                 if let Some(gpu) = &self.gpu {
                     for tile in &mut self.tiles {
                         gpu.patch_tile(tile, &p);
@@ -237,6 +246,17 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    fn set_detail(&mut self, d: Option<Detail>) {
+        self.detail = match (&self.gpu, d) {
+            (Some(gpu), Some(Detail { rect: r, image })) if image.width.max(image.height) <= gpu.max_tile => {
+                let tile = gpu.make_tile(&image, 0, 0, image.width, image.height, image.width < r.width());
+                gpu.place(&tile, r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32);
+                Some(tile)
+            }
+            _ => None,
+        };
     }
 
     fn attach(&mut self, window: NativeWindow) -> Result<(), String> {
@@ -410,13 +430,19 @@ impl Renderer {
         let Some(img) = self.pending_image.take() else { return };
         self.tiles.clear();
         let step = gpu.max_tile;
+        let small = self.image_size != (img.width, img.height);
         let mut y = 0;
         while y < img.height {
             let th = step.min(img.height - y);
             let mut x = 0;
             while x < img.width {
                 let tw = step.min(img.width - x);
-                self.tiles.push(gpu.make_tile(&img, x, y, tw, th, false));
+                let tile = gpu.make_tile(&img, x, y, tw, th, small);
+                if small {
+                    let (kx, ky) = (self.image_size.0 as f32 / img.width as f32, self.image_size.1 as f32 / img.height as f32);
+                    gpu.place(&tile, x as f32 * kx, y as f32 * ky, tw as f32 * kx, th as f32 * ky);
+                }
+                self.tiles.push(tile);
                 x += tw;
             }
             y += th;
@@ -456,12 +482,12 @@ impl Renderer {
             });
             pass.set_pipeline(&gpu.pipeline);
             pass.set_bind_group(0, &gpu.view_layout_group, &[]);
-            let shown: &[Tile] = match (&self.original, &self.preview) {
-                (Some(t), _) if self.comparing => std::slice::from_ref(t),
-                (_, Some(t)) => std::slice::from_ref(t),
-                _ => &self.tiles,
+            let (shown, detail): (&[Tile], _) = match (&self.original, &self.preview) {
+                (Some(t), _) if self.comparing => (std::slice::from_ref(t), None),
+                (_, Some(t)) => (std::slice::from_ref(t), None),
+                _ => (&self.tiles, self.detail.as_ref()),
             };
-            for tile in shown {
+            for tile in shown.iter().chain(detail) {
                 pass.set_bind_group(1, &tile.bind_group, &[]);
                 pass.set_vertex_buffer(0, tile.vertices.slice(..));
                 pass.draw(0..6, 0..1);

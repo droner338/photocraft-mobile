@@ -133,11 +133,11 @@ class MainActivity : ComponentActivity() {
             runCatching {
                 val st = JSONObject(NativeEngine.state())
                 if ((st.optJSONArray("layers")?.length() ?: 0) == 0 || !st.optBoolean("canUndo")) return@runCatching
-                val tmp = File(dir, "autosave.tmp.psd").apply { delete() }
-                NativeEngine.query("file.saveACopy", JSONObject().put("path", tmp.absolutePath).toString())
+                val tmp = File(dir, "autosave.tmp.pcraft").apply { delete() }
+                NativeEngine.query("file.saveACopy", JSONObject().put("path", tmp.absolutePath).put("draft", true).toString())
                 if (tmp.length() > 0) {
                     File(dir, AUTOSAVE_NAME).writeText(currentFileName)
-                    tmp.renameTo(File(dir, AUTOSAVE))
+                    if (tmp.renameTo(File(dir, AUTOSAVE))) File(dir, OLD_AUTOSAVE).delete()
                 }
             }
         }.start()
@@ -373,16 +373,17 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
 
     /** Vorlage anwenden; dieselbe noch einmal antippen nimmt sie wieder weg. */
     fun applyFilter(p: Preset) {
-        if (lastPreset?.let { it.first == p.id && it.second == doc?.past } == true) swapFilter(null)
+        val d = doc ?: return
+        if (presetOf(d)?.first?.id == p.id) swapFilter(if (lastPreset?.second == d.past) null else { { lookSteps(it, null) } })
         else swapFilter({ filterSteps(p, it) }) { lastPreset = p.id to (doc?.past ?: 0) }
     }
 
     fun applyLook(look: Look?) {
         val d = doc ?: return
-        val preset = lastPreset?.second == d.past
-        if (!preset && look == currentLook(d)) return
+        val fresh = lastPreset?.second == d.past
+        if (presetOf(d) == null && look == currentLook(d)) return
         banner = look
-        swapFilter(if (look == null && preset) null else { { lookSteps(it, look) } })
+        swapFilter(if (look == null && fresh) null else { { lookSteps(it, look) } })
     }
 
     fun applyPreset(p: Preset) = when (p.type) {
@@ -447,6 +448,8 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 tool = Tool.View
                 tab = Tab.Filter
                 currentFileName = name
+                // Wiederhergestellt, bevor die Effekte im vollen Bild gerechnet waren: neu aufbauen.
+                doc?.let { i -> fxLayer(i)?.takeIf { it.open }?.let { l -> live.commit({ steps(*fxSteps(doc!!, recipe(doc!!), l.preset).toTypedArray(), restoreActive(doc!!)) }) } }
                 brush.size = (max(r[0], r[1]) / 80f).coerceIn(4f, 200f)
                 LoadState.Done("$name · ${bytes.size / 1024} KB · ${r[2]} ms · ${NativeEngine.status()}")
             } catch (e: OutOfMemoryError) {
@@ -459,10 +462,11 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
 
     fun open(uri: Uri) = openWith { displayName(context, uri) to context.contentResolver.openInputStream(uri)!!.use { it.readBytes() } }
 
-    val autosave = remember { File(context.filesDir, AUTOSAVE).takeIf { it.exists() } }
+    fun autosave() = listOf(AUTOSAVE, OLD_AUTOSAVE).map { File(context.filesDir, it) }.firstOrNull { it.exists() }
     fun restore() = openWith {
         val name = File(context.filesDir, AUTOSAVE_NAME).takeIf { it.exists() }?.readText()?.ifBlank { null } ?: "wiederhergestellt.psd"
-        "${name.substringBeforeLast('.')}.psd" to File(context.filesDir, AUTOSAVE).readBytes()
+        val file = autosave() ?: error("Es gibt keine Sicherung.")
+        "${name.substringBeforeLast('.')}.${file.extension}" to file.readBytes()
     }
 
     // Große Dateien erst nach Rückfrage öffnen: Ebenen-PSDs brauchen ein Vielfaches ihrer Dateigröße an RAM.
@@ -624,6 +628,28 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         }
     }
 
+    // Große Bilder: steht die Ansicht still, den sichtbaren Ausschnitt scharf nachladen.
+    var sharpening by remember { mutableStateOf(false) }
+    LaunchedEffect(doc, view.tick, live.busy, live.showing) {
+        sharpening = false
+        if (doc == null || live.busy || live.showing || view.imageW <= 0f) return@LaunchedEffect
+        kotlinx.coroutines.delay(200)
+        try {
+            while (true) {
+                val a = view.toDoc(Offset.Zero)
+                val b = view.toDoc(Offset(view.viewW, view.viewH))
+                val r = withContext(Dispatchers.Default) { NativeEngine.detail(a.x.toInt(), a.y.toInt(), b.x.toInt() + 1, b.y.toInt() + 1, view.scale) }
+                sharpening = r == 1
+                if (r != 1) break
+                kotlinx.coroutines.delay(500)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: RuntimeException) {
+            sharpening = false // die verkleinerte Anzeige bleibt
+        }
+    }
+
     LaunchedEffect(lastAction) {
         if (lastAction.isNotEmpty()) {
             kotlinx.coroutines.delay(if (lastAction.startsWith("Fehler")) 6000 else 2500)
@@ -635,7 +661,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     if (d == null) {
         Box(Modifier.fillMaxSize()) {
             GalleryScreen(
-                canRestore = autosave != null && autosave.exists(),
+                canRestore = autosave() != null,
                 onOpen = { openChecked(it) },
                 onPickFile = { picker.launch(arrayOf("image/*", "application/octet-stream", "*/*")) },
                 onRestore = { restore() },
@@ -990,6 +1016,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 }
             }
             if (comparing) Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint("Vorher") }
+            else if (sharpening) Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint("Wird scharf gerechnet …") }
             if (lastAction.startsWith("Fehler")) { // sonst nur Fehler anzeigen, keine Erfolgsmeldungen
                 Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint(lastAction) }
             }
@@ -1060,7 +1087,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         }
                     }
                     FilterPanel(
-                        d, live, thumbs, presetOn = lastPreset?.takeIf { it.second == d.past }?.first, enabled = !live.busy && !swapping,
+                        d, live, thumbs, enabled = !live.busy && !swapping,
                         onLook = { applyLook(it) }, onPreset = { applyPreset(it) }, onEdit = { presetEdit = it }, onSave = { presetSave = PresetType.Filter to null },
                         onFavorite = { Favorites.toggle(context, it) },
                     )
@@ -1263,7 +1290,11 @@ private fun Hint(text: String, color: Color = Color.White) {
 }
 
 /** Automatische Sicherung beim Verlassen der App (siehe MainActivity.onStop). */
-private const val AUTOSAVE = "autosave.psd"
+/** Eigenes Format der Engine: öffnet auch sehr große Bilder sparsam (PSD bräuchte bei 150 Megapixeln über 5 GB). */
+private const val AUTOSAVE = "autosave.pcraft"
+
+/** So hieß sie bis 1.5.0. */
+private const val OLD_AUTOSAVE = "autosave.psd"
 private const val AUTOSAVE_NAME = "autosave.name"
 
 /** Dateiname des offenen Dokuments, für die automatische Sicherung. */

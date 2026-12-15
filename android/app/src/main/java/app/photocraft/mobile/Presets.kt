@@ -40,7 +40,9 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 enum class PresetType(val title: String, val empty: String) {
     Filter("Filter-Vorlagen", "Stelle Filter ein und speichere sie hier."),
@@ -145,25 +147,92 @@ fun filterData(parts: List<FilterPart>): JSONObject = JSONObject()
 
 private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).map { getJSONObject(it) }
 
-/** Effekte und Look wie in der Vorlage, Korrekturen gleicher Art werden ersetzt. Texte und Logos bleiben unberührt. */
-fun filterSteps(p: Preset, doc: DocInfo): JSONArray = steps(*buildList {
-    deleteLook(doc)?.let { add(it) }
-    addAll(fxSteps(doc, p.data.optJSONArray("effects").objects()))
-    p.data.optJSONArray("adjust").objects().forEach { a ->
+val Preset.onlyEffects get() = !data.has("look") && data.optJSONArray("adjust").objects().isEmpty()
+
+/** Effekte der Vorlage bei dieser Stärke (Prozent): der erste Regler jedes Effekts geht mit. */
+private fun Preset.effects(strength: Float): List<JSONObject> = data.optJSONArray("effects").objects().map { e ->
+    JSONObject(e.toString()).apply {
+        val key = EFFECT_KINDS.firstOrNull { it.german == getString("kind") }?.sliders?.get(0)?.key ?: "s"
+        val v = getJSONObject("values")
+        if (v.has(key)) v.put(key, (v.getDouble(key) * strength * 0.1).roundToInt() / 10.0)
+    }
+}
+
+/** Die Vorlage, die gerade am Bild hängt, und ihre Stärke. */
+fun presetOf(doc: DocInfo): Pair<Preset, Int>? {
+    val mark = doc.layers.firstNotNullOfOrNull { it.preset } ?: return null
+    return PresetStore.all.firstOrNull { it.id == mark.id && it.type == PresetType.Filter }?.let { it to mark.strength }
+}
+
+/** Was von der angewendeten Vorlage noch unverändert da ist; selbst Nachgestelltes gehört nicht dazu. */
+class UsedPreset(val effects: List<JSONObject>, val adjusts: List<LayerItem>)
+
+fun usedPreset(doc: DocInfo): UsedPreset? {
+    val (p, strength) = presetOf(doc) ?: return null
+    val adjusts = p.data.optJSONArray("adjust").objects().mapNotNull { a ->
+        adjustLayer(a.getString("kind"), doc)?.takeIf { l ->
+            val want = a.getJSONObject("params")
+            abs(l.opacity - a.getInt("opacity") * strength / 100f) <= 1f && want.keys().asSequence().all { k ->
+                val x = want.opt(k)
+                val y = l.adjust?.opt(k)
+                if (x is Number && y is Number) abs(x.toDouble() - y.toDouble()) < 0.001 else x?.toString() == y?.toString()
+            }
+        }
+    }
+    return UsedPreset(p.effects(strength.toFloat()), adjusts)
+}
+
+/** Nimmt den Hinweis auf die Vorlage von den Ebenen. */
+fun unmark(doc: DocInfo): Array<JSONObject> = doc.layers.filter { it.preset != null }.map {
+    step("layer.setProps", JSONObject().put("layer", it.id).put("name", it.name + if (it.open) " " else ""))
+}.toTypedArray()
+
+/**
+ * Vorlage mit [strength] Prozent: Effekte und Look wie in der Vorlage, Korrekturen gleicher Art werden ersetzt.
+ * Hängt sie schon am Bild, ändert sich nur ihre Stärke; was danach dazukam, bleibt. Texte und Logos bleiben unberührt.
+ */
+fun filterSteps(p: Preset, doc: DocInfo, strength: Float = 100f): JSONArray = steps(*buildList {
+    val same = presetOf(doc)?.first?.id == p.id
+    val mark = PresetMark(p.id, strength.roundToInt())
+    val adjusts = p.data.optJSONArray("adjust").objects()
+    val kinds = adjusts.map { it.getString("kind") }
+    // Korrekturen einer anderen Vorlage gehen mit ihr.
+    val gone = if (same) emptyList() else usedPreset(doc)?.adjusts?.filter { it.adjust?.optString("kind") !in kinds } ?: emptyList()
+    val look = p.data.optJSONObject("look")?.let { l -> LOOKS.firstOrNull { it.id == l.getString("id") }?.let { it to l.getInt("opacity") * strength / 100f } }
+    // Den Hinweis trägt die Look-Ebene, sonst die erste Korrektur, sonst die Effektebene.
+    val onFx = look == null && adjusts.isEmpty()
+    addAll(unmark(doc))
+    gone.forEach { add(step("layer.delete", JSONObject().put("layer", it.id))) }
+    val keep = if (same && look?.first == currentLook(doc)) lookLayer(doc) else null
+    if (keep == null) deleteLook(doc)?.let { add(it) }
+
+    val mine = p.effects(strength)
+    val want = if (same) recipe(doc).filter { e -> mine.none { it.getString("kind") == e.getString("kind") } } + mine else mine
+    val fx = fxLayer(doc)
+    if (fx != null && sameRecipe(recipe(doc), want)) {
+        if (onFx) add(step("layer.setProps", JSONObject().put("layer", fx.id).put("name", fx.name + mark + if (fx.open) " " else "")))
+        add(selectBase(doc))
+    } else addAll(fxSteps(doc, want, mark.takeIf { onFx }))
+
+    adjusts.forEachIndexed { i, a ->
         val kind = a.getString("kind")
         val old = adjustLayer(kind, doc)
         fun params() = JSONObject().apply { if (old != null) put("layer", old.id) }
         if (old == null) add(newAdjust(kind))
         val values = a.getJSONObject("params")
         if (values.length() > 0) add(step("layer.setAdjustment", params().apply { values.keys().forEach { put(it, values.get(it)) } }))
-        add(step("layer.setProps", params().put("opacity", a.getInt("opacity") / 100.0).put("visible", true)))
+        val props = params().put("opacity", a.getInt("opacity") * strength / 10000.0).put("visible", true)
+        if (look == null && i == 0) props.put("name", (old?.name ?: adjustName(kind)) + mark)
+        add(step("layer.setProps", props))
     }
-    p.data.optJSONObject("look")?.let { l ->
-        val look = LOOKS.firstOrNull { it.id == l.getString("id") } ?: return@let
-        topAdjust(doc)?.let { add(step("layer.select", JSONObject().put("layer", it.id))) }
-        addAll(newLook(look, l.getInt("opacity")))
+    if (look != null) {
+        if (keep != null) add(step("layer.setProps", JSONObject().put("layer", keep.id).put("opacity", look.second / 100.0).put("name", keep.name + mark)))
+        else {
+            topAdjust(doc, gone)?.let { add(step("layer.select", JSONObject().put("layer", it.id))) }
+            addAll(newLook(look.first, look.second, mark))
+        }
     }
-    restoreActive(doc)?.let { add(it) }
+    restoreActive(if (doc.active in gone) doc.copy(layers = doc.layers.map { it.copy(active = it == photoLayer(doc)) }) else doc)?.let { add(it) }
 }.toTypedArray())
 
 // ---------------------------------------------------------------- Text und Logo

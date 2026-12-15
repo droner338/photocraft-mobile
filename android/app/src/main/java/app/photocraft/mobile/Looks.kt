@@ -95,14 +95,14 @@ fun lookLayer(doc: DocInfo): LayerItem? = doc.layers.firstOrNull { it.kind == "A
 fun currentLook(doc: DocInfo): Look? = lookLayer(doc)?.let { l -> LOOKS.firstOrNull { it.german == l.name.removePrefix(LOOK_LAYER) } }
 
 /** Oberste Korrektur, die direkt auf Foto und Effekten liegt: darüber kommt der Look. */
-fun topAdjust(doc: DocInfo): LayerItem? {
+fun topAdjust(doc: DocInfo, gone: List<LayerItem> = emptyList()): LayerItem? {
     val base = doc.layers.indexOf(fxLayer(doc) ?: photoLayer(doc) ?: return null)
-    return doc.layers.take(base.coerceAtLeast(0)).takeLastWhile { it.adjust != null }.firstOrNull { it != lookLayer(doc) }
+    return doc.layers.take(base.coerceAtLeast(0)).takeLastWhile { it.adjust != null }.firstOrNull { it != lookLayer(doc) && it !in gone }
 }
 
 /** Look-Ebene über der gewählten Ebene. */
-fun newLook(look: Look, opacity: Int) = arrayOf(
-    step("app.look", JSONObject().put("look", look.id).put("name", LOOK_LAYER + look.german)),
+fun newLook(look: Look, opacity: Float, mark: PresetMark? = null) = arrayOf(
+    step("app.look", JSONObject().put("look", look.id).put("name", LOOK_LAYER + look.german + (mark ?: ""))),
     step("layer.setProps", JSONObject().put("opacity", opacity / 100.0)),
 )
 
@@ -110,19 +110,23 @@ fun deleteLook(doc: DocInfo) = lookLayer(doc)?.let { step("layer.delete", JSONOb
 
 /**
  * Wechselt den Look (null = ohne). Seine passenden Effekte kommen mit und gehen mit dem nächsten Look wieder;
- * selbst eingestellte Effekte bleiben, wie sie sind.
+ * selbst eingestellte Effekte bleiben, wie sie sind. Ebenso geht eine Vorlage mit allem, was von ihr kommt.
  */
 fun lookSteps(doc: DocInfo, look: Look?): JSONArray {
     val now = recipe(doc)
-    val brought = currentLook(doc)?.recipe ?: emptyList()
+    val used = usedPreset(doc)
+    val brought = used?.effects ?: currentLook(doc)?.recipe ?: emptyList()
+    val gone = used?.adjusts ?: emptyList()
     val own = now.filter { e -> brought.none { sameRecipe(listOf(it), listOf(e)) } }
     val want = own + (look?.recipe ?: emptyList()).filter { e -> own.none { it.getString("kind") == e.getString("kind") } }
     return steps(
+        *unmark(doc),
         deleteLook(doc),
+        *gone.map { step("layer.delete", JSONObject().put("layer", it.id)) }.toTypedArray(),
         *(if (sameRecipe(now, want)) listOf(selectBase(doc)) else fxSteps(doc, want)).toTypedArray(),
-        topAdjust(doc)?.let { step("layer.select", JSONObject().put("layer", it.id)) },
-        *(if (look == null) emptyArray() else newLook(look, 100)),
-        restoreActive(doc),
+        topAdjust(doc, gone)?.let { step("layer.select", JSONObject().put("layer", it.id)) },
+        *(if (look == null) emptyArray() else newLook(look, 100f)),
+        restoreActive(if (doc.active in gone) doc.copy(layers = doc.layers.map { it.copy(active = it == photoLayer(doc)) }) else doc),
     )
 }
 
@@ -149,14 +153,15 @@ fun thumbnail(steps: JSONArray): ImageBitmap {
 
 private val CARD = RoundedCornerShape(10.dp)
 
-/** Looks und eigene Vorlagen als Raster, darunter das Lineal für die Stärke des Looks. */
+/** Looks und eigene Vorlagen als Raster, darunter das Lineal für die Stärke des Looks oder der Vorlage. */
 @Composable
 fun FilterPanel(
-    doc: DocInfo, live: LiveEdit, thumbs: Map<String, ImageBitmap>, presetOn: String?, enabled: Boolean,
+    doc: DocInfo, live: LiveEdit, thumbs: Map<String, ImageBitmap>, enabled: Boolean,
     onLook: (Look?) -> Unit, onPreset: (Preset) -> Unit, onEdit: (Preset) -> Unit, onSave: () -> Unit, onFavorite: (String) -> Unit,
 ) {
     val look = currentLook(doc)
-    val strength = lookLayer(doc)?.opacity ?: 0
+    val preset = presetOf(doc)
+    val strength = preset?.second ?: lookLayer(doc)?.opacity ?: 0
     val presets = PresetStore.all.filter { it.type == PresetType.Filter }
     val canSave = filterParts(doc).isNotEmpty()
     val now by rememberUpdatedState(doc)
@@ -167,7 +172,7 @@ fun FilterPanel(
             GridCells.Fixed(4), Modifier.fillMaxWidth().height(172.dp).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item(key = "original") { LookCard("Ohne", thumbs["original"], look == null && presetOn == null, enabled, onClick = { onLook(null) }) }
+            item(key = "original") { LookCard("Ohne", thumbs["original"], look == null && preset == null, enabled, onClick = { onLook(null) }) }
             item(key = "save") {
                 val c = MaterialTheme.colorScheme.primary.copy(alpha = if (canSave) 1f else 0.4f)
                 Column(
@@ -183,12 +188,20 @@ fun FilterPanel(
             items(cards, key = { favoriteId(it) }) { c ->
                 val id = favoriteId(c)
                 val fav = id in Favorites.ids
-                if (c is Look) LookCard(c.german, thumbs[id], c == look && presetOn == null, enabled, "+${sliding ?: strength}", fav, { onFavorite(id) }) { onLook(c) }
-                else if (c is Preset) LookCard(c.name, thumbs[id], c.id == presetOn, enabled, "✓", fav, { onFavorite(id) }, { onEdit(c) }) { onPreset(c) }
+                if (c is Look) LookCard(c.german, thumbs[id], c == look && preset == null, enabled, "+${sliding ?: strength}", fav, { onFavorite(id) }) { onLook(c) }
+                else if (c is Preset) LookCard(c.name, thumbs[id], c.id == preset?.first?.id, enabled, "+${sliding ?: strength}", fav, { onFavorite(id) }, { onEdit(c) }) { onPreset(c) }
             }
         }
         Box(Modifier.fillMaxWidth().height(58.dp), contentAlignment = Alignment.Center) {
-            if (look != null) {
+            if (preset != null) {
+                val p = preset.first
+                // Ohne Look und Korrekturen gäbe es bei 0 keine Ebene mehr, an der die Vorlage hängt.
+                val min = if (p.onlyEffects) 5f else 0f
+                Ruler("preset-${p.id}", "Stärke", strength.toFloat(), min..100f, 100f, 0, "", live.busy, onChange = { sliding = it.roundToInt(); live.preview { filterSteps(p, now, it) } }) {
+                    sliding = null
+                    live.commit({ filterSteps(p, now, it) })
+                }
+            } else if (look != null) {
                 val steps = { v: Float -> lookLayer(now)?.let { steps(step("layer.setProps", JSONObject().put("layer", it.id).put("opacity", v / 100.0))) } ?: steps() }
                 Ruler(look.id, "Stärke", strength.toFloat(), 0f..100f, 100f, 0, "", live.busy, onChange = { sliding = it.roundToInt(); live.preview { steps(it) } }) {
                     sliding = null

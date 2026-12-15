@@ -38,6 +38,12 @@ object NativeEngine {
     /** Kleines Bild (längste Seite [side]) vom Ergebnis der Schritte: `[breite, höhe, argb…]`. Blockiert. */
     external fun thumb(stepsJson: String, side: Int): IntArray
 
+    /**
+     * Große Bilder zeigt der Canvas verkleinert: den sichtbaren Ausschnitt in voller Schärfe darüberlegen.
+     * 0 = nicht nötig, 1 = Effekte werden noch gerechnet (gleich noch einmal fragen), 2 = zu sehen. Blockiert.
+     */
+    external fun detail(x0: Int, y0: Int, x1: Int, y1: Int, zoom: Float): Int
+
     external fun clearPreview()
 
     /** Führt die Schritte als einen Rückgängig-Schritt aus; Ergebnis wie [command]. Blockiert. */

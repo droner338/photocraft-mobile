@@ -106,6 +106,11 @@ impl Image {
         while self.width.max(self.height) / n > max_side {
             n *= 2;
         }
+        self.shrink(n)
+    }
+
+    /// Fasst je `n`×`n` Bildpunkte zu einem zusammen.
+    pub fn shrink(&self, n: u32) -> Image {
         let (w, h) = ((self.width / n).max(1), (self.height / n).max(1));
         let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
         let stride = self.width as usize * 4;
@@ -133,14 +138,18 @@ impl Image {
 /// Öffnet eine Datei aus Bytes als einziges Dokument und rendert sie bandweise nach RGBA8.
 /// Bandweise heißt: nie eine volle Float-Kopie (bei 12 MP wären das ~190 MB).
 pub fn open_and_render(session: &mut Session, name: &str, bytes: &[u8]) -> Result<Image, String> {
+    open(session, name, bytes)?;
+    render_rgba(&session.active().ok_or("Kein Dokument geöffnet")?.doc)
+}
+
+/// Öffnet eine Datei aus Bytes als einziges Dokument.
+pub fn open(session: &mut Session, name: &str, bytes: &[u8]) -> Result<(), String> {
     // Vorheriges Dokument verwerfen: M2 zeigt genau eins.
     let prefs = session.prefs().clone();
     *session = Session::new();
     session.edit_prefs(|p| *p = prefs);
 
-    photocraft_engine::file_cmds::open_bytes_as(session, name, bytes, None, None).map_err(|e| e.to_string())?;
-    let state = session.active().ok_or("Kein Dokument geöffnet")?;
-    render_rgba(&state.doc)
+    photocraft_engine::file_cmds::open_bytes_as(session, name, bytes, None, None).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Rendert das ganze Dokument bandweise in vormultipliziertes RGBA8.
@@ -365,6 +374,25 @@ pub fn render_rect(doc: &photocraft_doc::Document, rect: photocraft_doc::Rect) -
         photocraft_compose::RenderBandsError::Sink(e) => e,
     })?;
     Ok(Image { width: w, height: h, rgba })
+}
+
+/// Wie [`render_rect`], aber auf 1/`n` verkleinert und streifenweise, damit nie der ganze Ausschnitt im Speicher liegt.
+/// Gibt auch den (auf Vielfache von `n` gekürzten) Ausschnitt zurück.
+pub fn render_small(doc: &photocraft_doc::Document, rect: photocraft_doc::Rect, n: u32) -> Result<(photocraft_doc::Rect, Image), String> {
+    let n = n.min(rect.width()).min(rect.height()).max(1);
+    let (w, h) = (rect.width() / n, rect.height() / n);
+    let rect = photocraft_doc::Rect::new(rect.x0, rect.y0, rect.x0 + (w * n) as i32, rect.y0 + (h * n) as i32);
+    if n == 1 {
+        return Ok((rect, render_rect(doc, rect)?));
+    }
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    let mut y = rect.y0;
+    while y < rect.y1 {
+        let to = (y + (1024 / n * n).max(n) as i32).min(rect.y1);
+        rgba.extend(render_rect(doc, photocraft_doc::Rect::new(rect.x0, y, rect.x1, to))?.shrink(n).rgba);
+        y = to;
+    }
+    Ok((rect, Image { width: w, height: h, rgba }))
 }
 
 /// Registriert eine Schriftdatei (TTF/OTF/TTC) für Textebenen und gibt ihre Familiennamen zurück.

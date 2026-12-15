@@ -1,5 +1,5 @@
 //! PC-Test: Looks als Übersicht, Effektebene über dem versteckten Foto, Dauer bei großen Bildern.
-use photocraft_android::{engine, live, looks::LOOKS};
+use photocraft_android::{engine, looks::LOOKS, stage::Stage};
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -43,19 +43,19 @@ fn main() {
         v.push(json!({"id":"layer.setProps","params":{"layer":photo,"visible":false}}));
         v
     };
-    let (mut lv, mut th) = (None, None);
+    let mut stage = Stage::default();
     for (i, l) in LOOKS.iter().enumerate() {
         let js = json!([{"id":"layer.select","params":{"layer":photo}},{"id":"app.look","params":{"look":l.id,"name":format!("Look: {}", l.id)}}]).to_string();
         let t = Instant::now();
-        live::thumb(&s, &mut th, &js, 200).unwrap();
+        stage.thumb(&s, &js, 200).unwrap();
         let t1 = t.elapsed();
         let t = Instant::now();
-        let img = live::preview(&s, &mut lv, &js).unwrap();
+        let img = stage.preview(&s, &js).unwrap();
         println!("{} Kachel {t1:?} Vorschau {:?}", l.id, t.elapsed());
         save(&format!("{:02}-{}", i + 1, l.id), &img.reduced(600));
     }
     for (n, f) in [("soft", soft(75.0)), ("glow", glow(40.0)), ("vignette", vignette.clone())] {
-        let img = live::preview(&s, &mut lv, &Value::from(fx(f)).to_string()).unwrap();
+        let img = stage.preview(&s, &Value::from(fx(f)).to_string()).unwrap();
         save(&format!("fx-{n}"), &img.reduced(600));
     }
     let mut all = soft(60.0);
@@ -66,7 +66,7 @@ fn main() {
     steps.push(json!({"id":"app.look","params":{"look":"eisblau","name":"Look: Eisblau"}}));
     let before = s.active().unwrap().doc.clone();
     let t = Instant::now();
-    let img = live::apply(&mut s, &Value::from(steps).to_string()).unwrap();
+    let img = stage.apply(&mut s, &Value::from(steps).to_string()).map(|f| f.image).unwrap();
     println!("Alles übernehmen: {:?}", t.elapsed());
     save("99-alles", &img.reduced(600));
     for l in state(&s)["layers"].as_array().unwrap() {
@@ -79,8 +79,8 @@ fn main() {
     let mut again = vec![json!({"id":"layer.delete","params":{"layer":old}})];
     again.extend(fx(glow(30.0)));
     again.push(json!({"id":"layer.select","params":{"layer":photo}}));
-    live::preview(&s, &mut lv, &Value::from(again.clone()).to_string()).unwrap();
-    live::apply(&mut s, &Value::from(again).to_string()).unwrap();
+    stage.preview(&s, &Value::from(again.clone()).to_string()).unwrap();
+    stage.apply(&mut s, &Value::from(again).to_string()).map(|f| f.image).unwrap();
     let names = |s: &photocraft_engine::Session| layers(s).iter().map(|l| format!("{} {}", l["name"], l["visible"])).collect::<Vec<_>>();
     println!("Nach Änderung: {:?}", names(&s));
     assert_eq!(layers(&s).len(), 3);
@@ -95,7 +95,7 @@ fn main() {
         {"id":"layer.delete","params":{"layer":layers(&s)[1]["id"]}},
         {"id":"layer.setProps","params":{"layer":photo,"visible":true}}
     ]);
-    let bare = live::apply(&mut s, &bare.to_string()).unwrap();
+    let bare = stage.apply(&mut s, &bare.to_string()).map(|f| f.image).unwrap();
     engine::command(&mut s, "edit.undo", "{}").unwrap();
     let mut plain = photocraft_engine::Session::new();
     engine::open_and_render(&mut plain, &format!("t.{ext}"), &std::fs::read(&a[1]).unwrap()).unwrap();
@@ -124,7 +124,7 @@ fn main() {
         let direct = engine::command(&mut tight, "filter.blur.gaussianBlur", &blur.to_string()).err();
         if direct.is_none() { engine::command(&mut tight, "edit.undo", "{}").unwrap(); }
         let t = Instant::now();
-        let r = live::apply(&mut tight, &json!([{"id":"filter.blur.gaussianBlur","params":blur}]).to_string());
+        let r = stage.apply(&mut tight, &json!([{"id":"filter.blur.gaussianBlur","params":blur}]).to_string()).map(|f| f.image);
         println!("{mb} MB: direkt {:?}, mit Wiederholung {:?} {:?}", direct.map(|e| e.chars().take(40).collect::<String>()), r.as_ref().map(|_| "ok"), t.elapsed());
         if r.is_ok() { engine::command(&mut tight, "edit.undo", "{}").unwrap(); }
     }

@@ -6,6 +6,8 @@
 pub mod engine;
 pub mod live;
 pub mod looks;
+pub mod stage;
+pub mod turn;
 
 /// Schreibt Panics (auch aus dem Render-Thread) ins Android-Log, Tag „PhotoCraft“.
 #[cfg(target_os = "android")]
@@ -63,6 +65,7 @@ mod jni_api {
 
     use crate::engine;
     use crate::render::{self, Cmd};
+    use crate::stage::{DetailResult, Shown, Stage};
 
     fn throw(env: &mut JNIEnv, msg: &str) {
         let _ = env.throw_new("java/lang/RuntimeException", msg);
@@ -96,14 +99,12 @@ mod jni_api {
         };
         let start = Instant::now();
         let result = engine::run(move |s| {
-            LIVE.with_borrow_mut(|l| *l = None);
-            THUMB.with_borrow_mut(|l| *l = None);
-            engine::open_and_render(s, &name, &bytes)
+            STAGE.with_borrow_mut(|st| st.open(s, &name, &bytes))
         }).and_then(|r| r);
         match result {
             Ok(img) => {
-                let info = [img.width as i32, img.height as i32, start.elapsed().as_millis() as i32];
-                render::send(Cmd::Original(img.reduced(2048)));
+                let info = [img.full.0 as i32, img.full.1 as i32, start.elapsed().as_millis() as i32];
+                render::send(Cmd::Original(img.image.reduced(2048)));
                 render::send(Cmd::Image(img));
                 match env.new_int_array(3) {
                     Ok(arr) => {
@@ -177,11 +178,7 @@ mod jni_api {
         let params = string(&mut env, &params);
         let result = engine::run(move |s| {
             let start = Instant::now();
-            let redraw = engine::command(s, &id, &params)?;
-            if s.active().is_none() {
-                THUMB.with_borrow_mut(|l| *l = None);
-                LIVE.with_borrow_mut(|l| *l = None); // Dokument geschlossen: Speicher freigeben
-            }
+            let redraw = STAGE.with_borrow_mut(|st| st.command(s, &id, &params))?;
             let ms = start.elapsed().as_millis();
             Ok::<_, String>((redraw, ms))
         })
@@ -189,9 +186,9 @@ mod jni_api {
         match result {
             Ok((redraw, ms)) => {
                 match redraw {
-                    engine::Redraw::Nothing => {}
-                    engine::Redraw::Region(p) => render::send(Cmd::Patch(p)),
-                    engine::Redraw::Full(img) => render::send(Cmd::Image(img)),
+                    Shown::Nothing => {}
+                    Shown::Region(p) => render::send(Cmd::Patch(p)),
+                    Shown::Full(img) => render::send(Cmd::Image(img)),
                 }
                 LAST_RENDER_MS.store(ms as u64, std::sync::atomic::Ordering::Relaxed);
                 Java_app_photocraft_mobile_NativeEngine_state(env, _c)
@@ -204,17 +201,15 @@ mod jni_api {
     }
 
     thread_local! {
-        /// Verkleinerte Kopie für die Live-Vorschau; lebt nur auf dem Engine-Thread.
-        static LIVE: std::cell::RefCell<Option<crate::live::Live>> = const { std::cell::RefCell::new(None) };
-        /// Winzige Kopie für die Kacheln der Filterauswahl.
-        static THUMB: std::cell::RefCell<Option<crate::live::Live>> = const { std::cell::RefCell::new(None) };
+        /// Verkleinerte Kopien für Anzeige und Vorschau; lebt nur auf dem Engine-Thread.
+        static STAGE: std::cell::RefCell<Stage> = std::cell::RefCell::new(Stage::default());
     }
 
     /// Zeigt das Ergebnis der Schritte (JSON, siehe `live`), ohne das Dokument zu ändern.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_preview(mut env: JNIEnv, _c: JClass, steps: JString) {
         let steps = string(&mut env, &steps);
-        match engine::run(move |s| LIVE.with_borrow_mut(|l| crate::live::preview(s, l, &steps))).and_then(|r| r) {
+        match engine::run(move |s| STAGE.with_borrow_mut(|st| st.preview(s, &steps))).and_then(|r| r) {
             Ok(img) => render::send(Cmd::Preview(Some(img))),
             Err(e) => throw(&mut env, &e),
         }
@@ -224,7 +219,7 @@ mod jni_api {
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_thumb(mut env: JNIEnv, _c: JClass, steps: JString, side: jint) -> jintArray {
         let steps = string(&mut env, &steps);
-        let result = engine::run(move |s| THUMB.with_borrow_mut(|l| crate::live::thumb(s, l, &steps, side.clamp(16, 512) as u32))).and_then(|r| r);
+        let result = engine::run(move |s| STAGE.with_borrow_mut(|st| st.thumb(s, &steps, side.clamp(16, 512) as u32))).and_then(|r| r);
         let data = result.map(|img| {
             let mut out = vec![img.width as i32, img.height as i32];
             // Android-Bitmaps erwarten über `createBitmap(int[])` nicht vormultiplizierte Werte.
@@ -244,6 +239,26 @@ mod jni_api {
         }
     }
 
+    /// Bei großen Bildern: den Ausschnitt in voller Schärfe zeigen. 0 = nicht nötig, 1 = wird noch gerechnet, 2 = zu sehen.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_detail(mut env: JNIEnv, _c: JClass, x0: jint, y0: jint, x1: jint, y1: jint, zoom: jfloat) -> jint {
+        match engine::run(move |s| STAGE.with_borrow_mut(|st| st.detail(s, (x0, y0, x1, y1), f64::from(zoom)))).and_then(|r| r) {
+            Ok(DetailResult::NotNeeded) => {
+                render::send(Cmd::Detail(None));
+                0
+            }
+            Ok(DetailResult::Working) => 1,
+            Ok(DetailResult::Ready(d)) => {
+                render::send(Cmd::Detail(Some(d)));
+                2
+            }
+            Err(e) => {
+                throw(&mut env, &e);
+                0
+            }
+        }
+    }
+
     /// Vorschau wegnehmen: das echte Bild ist wieder zu sehen.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_clearPreview(_env: JNIEnv, _c: JClass) {
@@ -254,7 +269,7 @@ mod jni_api {
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_apply(mut env: JNIEnv, _c: JClass, steps: JString) -> jstring {
         let steps = string(&mut env, &steps);
-        match engine::run(move |s| crate::live::apply(s, &steps)).and_then(|r| r) {
+        match engine::run(move |s| STAGE.with_borrow_mut(|st| st.apply(s, &steps))).and_then(|r| r) {
             Ok(img) => {
                 render::send(Cmd::Image(img));
                 Java_app_photocraft_mobile_NativeEngine_state(env, _c)
@@ -278,7 +293,7 @@ mod jni_api {
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_query(mut env: JNIEnv, _c: JClass, id: JString, params: JString) -> jstring {
         let id = string(&mut env, &id);
         let params = string(&mut env, &params);
-        match engine::run(move |s| engine::query(s, &id, &params)).and_then(|r| r) {
+        match engine::run(move |s| STAGE.with_borrow_mut(|st| st.query(s, &id, &params))).and_then(|r| r) {
             Ok(json) => jstr(&mut env, &json),
             Err(e) => {
                 throw(&mut env, &e);
