@@ -3318,6 +3318,7 @@ dependencies = [
  "photocraft-text",
  "pollster",
  "raw-window-handle",
+ "rayon",
  "serde_json",
  "wgpu",
 ]

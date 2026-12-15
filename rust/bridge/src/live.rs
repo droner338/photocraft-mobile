@@ -173,9 +173,48 @@ fn run_steps(s: &mut Session, steps: Vec<Value>, scale: Option<f64>, key: Option
         } else {
             id
         };
-        s.execute(&id, params).map_err(|e| e.to_string())?;
+        execute(s, &id, params)?;
     }
     Ok(())
+}
+
+/// Gibt freien, aber noch belegten Speicher ans System zurück. Die Engine rechnet ihn sonst als verbraucht
+/// und lehnt große Filter ab.
+fn purge() {
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn mallopt(option: i32, value: i32) -> i32;
+        }
+        const M_PURGE: i32 = -101;
+        const M_PURGE_ALL: i32 = -104; // ab Android 14
+        // SAFETY: reine Aufforderung an die Speicherverwaltung, Zeiger bleiben gültig.
+        unsafe {
+            if mallopt(M_PURGE_ALL, 0) == 0 {
+                mallopt(M_PURGE, 0);
+            }
+        }
+    }
+}
+
+/// Führt einen Befehl aus. Lehnt die Engine ihn wegen zu wenig Arbeitsspeicher ab, versucht sie es mit
+/// immer weniger Rechenkernen: Jeder Kern braucht eigenen Platz. Das dauert länger, gelingt aber.
+fn execute(s: &mut Session, id: &str, params: Value) -> Result<(), String> {
+    let refused = |e: &str| e.contains("not enough working memory");
+    let mut result = s.execute(id, params.clone()).map(|_| ()).map_err(|e| e.to_string());
+    for threads in [0, 4, 2, 1] {
+        if !result.as_ref().is_err_and(|e| refused(e)) {
+            break;
+        }
+        purge();
+        result = if threads == 0 {
+            s.execute(id, params.clone()).map(|_| ()).map_err(|e| e.to_string())
+        } else {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(8 << 20).build().map_err(|e| e.to_string())?;
+            pool.install(|| s.execute(id, params.clone()).map(|_| ()).map_err(|e| e.to_string()))
+        };
+    }
+    result
 }
 
 /// Zeigt, wie das Bild nach `steps` aussähe. `live` wird bei Bedarf (neu) aufgebaut.

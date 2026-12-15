@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
@@ -113,8 +114,9 @@ fun deleteLook(doc: DocInfo) = lookLayer(doc)?.let { step("layer.delete", JSONOb
  */
 fun lookSteps(doc: DocInfo, look: Look?): JSONArray {
     val now = recipe(doc)
-    val untouched = now.isEmpty() || sameRecipe(now, currentLook(doc)?.recipe ?: emptyList())
-    val want = if (untouched) look?.recipe ?: emptyList() else now
+    val brought = currentLook(doc)?.recipe ?: emptyList()
+    val own = now.filter { e -> brought.none { sameRecipe(listOf(it), listOf(e)) } }
+    val want = own + (look?.recipe ?: emptyList()).filter { e -> own.none { it.getString("kind") == e.getString("kind") } }
     return steps(
         deleteLook(doc),
         *(if (sameRecipe(now, want)) listOf(selectBase(doc)) else fxSteps(doc, want)).toTypedArray(),
@@ -165,7 +167,7 @@ fun FilterPanel(
             GridCells.Fixed(4), Modifier.fillMaxWidth().height(172.dp).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            item(key = "original") { LookCard("Original", thumbs["original"], look == null && presetOn == null, enabled, onClick = { onLook(null) }) }
+            item(key = "original") { LookCard("Ohne", thumbs["original"], look == null && presetOn == null, enabled, onClick = { onLook(null) }) }
             item(key = "save") {
                 val c = MaterialTheme.colorScheme.primary.copy(alpha = if (canSave) 1f else 0.4f)
                 Column(
@@ -239,7 +241,9 @@ fun EffectPanel(doc: DocInfo, state: EffectState, live: LiveEdit) {
     val now by rememberUpdatedState(doc)
     val item = state.item
     Column(Modifier.fillMaxWidth()) {
-        LazyVerticalGrid(GridCells.Fixed(4), Modifier.fillMaxWidth().height(if ((item?.params?.size ?: 1) > 1) 124.dp else 160.dp).padding(horizontal = 12.dp)) {
+        // Beim Zurückkommen in den Reiter ist der gewählte Effekt zu sehen.
+        val grid = rememberLazyGridState(state.items.indexOf(item).coerceAtLeast(0) / 4 * 4)
+        LazyVerticalGrid(GridCells.Fixed(4), state = grid, modifier = Modifier.fillMaxWidth().height(if ((item?.params?.size ?: 1) > 1) 124.dp else 160.dp).padding(horizontal = 12.dp)) {
             items(state.items, key = { it.german }) { e ->
                 val main = e.params[0]
                 val v = main.get(doc)

@@ -28,6 +28,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -46,8 +47,16 @@ const val FX_LAYER = "Effekte "
 /** Regler eines Effekts. Der erste ist die Stärke: bei 0 ist der Effekt aus. */
 data class EffectSlider(val key: String, val german: String, val default: Float, val range: ClosedFloatingPointRange<Float> = 0f..100f, val unit: String = "")
 
-/** Wofür die Schritte gebaut werden: [side] = längste Bildseite in Bildpunkten, [center] = Mitte (0..1). */
-class EffectInput(private val values: Map<String, Float>, private val side: Float, val megapixels: Float, val center: Offset) {
+/** Wofür die Schritte gebaut werden: Bildgröße in Bildpunkten, [center] = Mitte (0..1). */
+class EffectInput(private val values: Map<String, Float>, private val width: Int, private val height: Int, val center: Offset) {
+    private val side = max(width, height).toFloat()
+    val megapixels = width * height / 1e6f
+    val landscape = width > height
+
+    /** Diagonale im Verhältnis zur längsten Seite. */
+    val diagonal = hypot(width.toFloat(), height.toFloat()) / side
+
+
     fun s(key: String) = values.getValue(key)
 
     /** Reglerwert → Bildpunkte: [share] der längsten Seite bei 100 %, unten feiner einstellbar. */
@@ -100,8 +109,13 @@ val EFFECT_KINDS = listOf(
     EffectKind("Soft Blur", listOf(STRENGTH)) { blend(length(0.007f), "normal", s("s")) },
     EffectKind("Glow", listOf(EffectSlider("o", "Stärke", 0f), EffectSlider("s", "Weichheit", 50f))) { blend(px("s", 0.055f, 1000f), "screen", s("o") * 0.8f) },
     EffectKind("Vignette", listOf(STRENGTH)) {
-        listOf(step("filter.lensCorrection", json(
-            "vignetteAmount" to -s("s") * 0.8f, "vignetteMidpoint" to 40f, "correctDistortion" to false, "correctVignette" to false, "correctCA" to false)))
+        // Verlauf statt Objektivkorrektur: die bräuchte bei 50 Megapixeln über 3 GB.
+        val stops = JSONArray("""[[0,"#ffffff"],[0.35,"#ffffff"],[1,"#000000"]]""")
+        listOf(
+            step("layer.newFillLayer.gradient", json("style" to "radial", "scale" to diagonal * 100f, "angle" to if (landscape) 0 else 90, "stops" to stops)),
+            step("layer.setProps", json("blend" to "multiply", "opacity" to s("s") * 0.009f, "clipped" to true)),
+            step("layer.mergeDown", JSONObject()),
+        )
     },
     EffectKind("Körnung", listOf(STRENGTH)) {
         // „amount“ wird für die Vorschau mit verkleinert: feines Korn wirkt auf dem eingepassten Bild schwächer.
@@ -123,7 +137,7 @@ private fun effectSteps(e: JSONObject, doc: DocInfo): List<JSONObject> {
     val values = kind.sliders.associate { it.key to v.optDouble(it.key, it.default.toDouble()).toFloat() }
     if (values.getValue(kind.sliders[0].key) <= 0f) return emptyList()
     val center = Offset(e.optDouble("x", 0.5).toFloat(), e.optDouble("y", 0.5).toFloat())
-    return kind.build(EffectInput(values, max(doc.width, doc.height).toFloat(), doc.width * doc.height / 1e6f, center))
+    return kind.build(EffectInput(values, doc.width, doc.height, center))
 }
 
 fun recipeEntry(kind: String, values: Map<String, Float>, center: Offset = Offset(0.5f, 0.5f)): JSONObject {

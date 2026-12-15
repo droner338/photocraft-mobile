@@ -26,7 +26,11 @@ fn main() {
     ];
     let soft = |v: f64| mix(0.007, "normal", v);
     let glow = |v: f64| mix(0.02, "screen", v);
-    let vignette = json!({"id":"filter.lensCorrection","params":{"vignetteAmount":-40,"correctDistortion":false,"correctVignette":false,"correctCA":false}});
+    let vignette = vec![
+        json!({"id":"layer.newFillLayer.gradient","params":{"style":"radial","scale":100.0*f64::from(orig.width).hypot(f64::from(orig.height))/side,"angle":if orig.width > orig.height {0} else {90},"stops":[[0,"#ffffff"],[0.35,"#ffffff"],[1,"#000000"]]}}),
+        json!({"id":"layer.setProps","params":{"blend":"multiply","opacity":0.6,"clipped":true}}),
+        json!({"id":"layer.mergeDown","params":{}}),
+    ];
     // So baut die App die Effektebene: Foto kopieren, Filter auf die Kopie, Foto verstecken.
     let fx = |f: Vec<Value>| {
         let mut v = vec![
@@ -50,13 +54,13 @@ fn main() {
         println!("{} Kachel {t1:?} Vorschau {:?}", l.id, t.elapsed());
         save(&format!("{:02}-{}", i + 1, l.id), &img.reduced(600));
     }
-    for (n, f) in [("soft", soft(75.0)), ("glow", glow(40.0)), ("vignette", vec![vignette.clone()])] {
+    for (n, f) in [("soft", soft(75.0)), ("glow", glow(40.0)), ("vignette", vignette.clone())] {
         let img = live::preview(&s, &mut lv, &Value::from(fx(f)).to_string()).unwrap();
         save(&format!("fx-{n}"), &img.reduced(600));
     }
     let mut all = soft(60.0);
     all.extend(glow(20.0));
-    all.push(vignette);
+    all.extend(vignette);
     all.push(json!({"id":"filter.noise.addNoise","params":{"amount":8,"monochromatic":true}}));
     let mut steps = fx(all);
     steps.push(json!({"id":"app.look","params":{"look":"eisblau","name":"Look: Eisblau"}}));
@@ -111,5 +115,18 @@ fn main() {
     for _ in 0..3 { engine::command(&mut s, "edit.undo", "{}").unwrap(); }
     engine::command(&mut s, "edit.undo", "{}").unwrap();
     assert!(std::sync::Arc::ptr_eq(&before, &s.active().unwrap().doc) || state(&s)["layers"].as_array().unwrap().len() == 1);
+    // Knapper Speicher: ohne weniger Kerne lehnt die Engine den Weichzeichner ab.
+    let mut tight = photocraft_engine::Session::new();
+    engine::open_and_render(&mut tight, &format!("t.{ext}"), &std::fs::read(&a[1]).unwrap()).unwrap();
+    for mb in [1600u32, 1500, 1400, 1300, 1200, 1100, 1000] {
+        tight.edit_prefs(|p| { p.performance.memory_usage_mb = mb; p.performance.memory_usage_percent = None; });
+        let blur = json!({"radius": side * 0.02});
+        let direct = engine::command(&mut tight, "filter.blur.gaussianBlur", &blur.to_string()).err();
+        if direct.is_none() { engine::command(&mut tight, "edit.undo", "{}").unwrap(); }
+        let t = Instant::now();
+        let r = live::apply(&mut tight, &json!([{"id":"filter.blur.gaussianBlur","params":blur}]).to_string());
+        println!("{mb} MB: direkt {:?}, mit Wiederholung {:?} {:?}", direct.map(|e| e.chars().take(40).collect::<String>()), r.as_ref().map(|_| "ok"), t.elapsed());
+        if r.is_ok() { engine::command(&mut tight, "edit.undo", "{}").unwrap(); }
+    }
     println!("Alles bestanden");
 }
