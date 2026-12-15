@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
@@ -50,6 +51,12 @@ data class LayerItem(
     val hasMask: Boolean = false,
     /** Werte einer Korrekturebene (`kind` + Parameter), sonst null. */
     val adjust: JSONObject? = null,
+    /** Textebene: Text, Größe, Schrift, Farbe, Stil; sonst null. */
+    val text: JSONObject? = null,
+    /** Eingeschaltete Effekte (stroke, dropShadow, outerGlow). */
+    val fx: JSONObject? = null,
+    /** Lage im Bild (nur Text und eingefügte Bilder). */
+    val bounds: Rect? = null,
 )
 
 data class DocInfo(
@@ -80,6 +87,12 @@ data class DocInfo(
                     active = l.getBoolean("active"),
                     hasMask = l.optBoolean("hasMask"),
                     adjust = l.optJSONObject("adjust"),
+                    text = l.optJSONObject("text"),
+                    fx = l.optJSONObject("fx"),
+                    bounds = l.optJSONArray("bounds")?.let { b ->
+                        fun at(i: Int) = b.getDouble(i).toFloat()
+                        Rect(at(0), at(1), at(2), at(3))
+                    },
                 )
             }
             return DocInfo(o.optInt("width"), o.optInt("height"), o.optDouble("resolution", 72.0).toFloat(), layers, o.optBoolean("canUndo"), o.optBoolean("canRedo"), o.optLong("renderMs"))

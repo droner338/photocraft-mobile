@@ -24,6 +24,13 @@ pub enum Cmd {
     Image(Image),
     /// Ersetzt einen Bereich des aktuellen Bildes.
     Patch(crate::engine::Patch),
+    /// Vorschau (beliebige Auflösung), über die ganze Bildfläche gezogen; `None` = wegnehmen.
+    /// Ein neues Bild oder ein Teil-Update beendet sie von selbst.
+    Preview(Option<Image>),
+    /// Bild im Zustand beim Öffnen, für den Vorher-Vergleich.
+    Original(Image),
+    /// Statt des Bildes das Original zeigen.
+    Compare(bool),
 }
 
 static RENDER: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
@@ -80,6 +87,8 @@ struct Gpu {
     view_buffer: wgpu::Buffer,
     tile_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// Für Vorschau und Original: auch vergrößert weich.
+    soft_sampler: wgpu::Sampler,
     max_tile: u32,
 }
 
@@ -98,6 +107,12 @@ struct Renderer {
     view: ViewUniform,
     tiles: Vec<Tile>,
     pending_image: Option<Image>,
+    /// Größe des aktuellen Bildes in Bildpunkten.
+    image_size: (u32, u32),
+    preview: Option<Tile>,
+    pending_original: Option<Image>,
+    original: Option<Tile>,
+    comparing: bool,
 }
 
 const SHADER: &str = r#"
@@ -135,6 +150,11 @@ impl Renderer {
             view: ViewUniform { viewport: [1.0, 1.0], scale: 1.0, _pad0: 0.0, offset: [0.0, 0.0], _pad1: [0.0; 2] },
             tiles: Vec::new(),
             pending_image: None,
+            image_size: (1, 1),
+            preview: None,
+            pending_original: None,
+            original: None,
+            comparing: false,
         };
         while let Ok(first) = rx.recv() {
             r.handle(first);
@@ -166,11 +186,50 @@ impl Renderer {
                 self.view.scale = scale;
                 self.view.offset = [ox, oy];
             }
+            Cmd::Preview(img) => {
+                self.preview = match (&self.gpu, img) {
+                    (Some(gpu), Some(img)) => {
+                        let tile = gpu.make_tile(&img, 0, 0, img.width, img.height, true);
+                        gpu.place(&tile, 0.0, 0.0, self.image_size.0 as f32, self.image_size.1 as f32);
+                        Some(tile)
+                    }
+                    _ => None,
+                };
+            }
+            Cmd::Original(img) => {
+                self.original = None;
+                self.pending_original = Some(img);
+            }
+            Cmd::Compare(on) => {
+                self.comparing = on;
+                let Some(gpu) = &self.gpu else { return };
+                if !on {
+                    return;
+                }
+                if let Some(img) = self.pending_original.take() {
+                    self.original = Some(gpu.make_tile(&img, 0, 0, img.width, img.height, true));
+                }
+                if let Some(t) = &self.original {
+                    // Nach Zuschneiden oder Drehen passt das Seitenverhältnis nicht mehr: mittig einpassen.
+                    let (iw, ih) = (self.image_size.0 as f32, self.image_size.1 as f32);
+                    let k = (iw / t.w as f32).min(ih / t.h as f32);
+                    let (w, h) = (t.w as f32 * k, t.h as f32 * k);
+                    // Rundung beim Verkleinern darf keinen Rand lassen.
+                    if (w - iw).abs() < iw * 0.005 && (h - ih).abs() < ih * 0.005 {
+                        gpu.place(t, 0.0, 0.0, iw, ih);
+                    } else {
+                        gpu.place(t, (iw - w) / 2.0, (ih - h) / 2.0, w, h);
+                    }
+                }
+            }
             Cmd::Image(img) => {
+                self.image_size = (img.width, img.height);
+                self.preview = None;
                 self.pending_image = Some(img);
                 self.upload();
             }
             Cmd::Patch(p) => {
+                self.preview = None;
                 if let Some(gpu) = &self.gpu {
                     for tile in &mut self.tiles {
                         gpu.patch_tile(tile, &p);
@@ -326,8 +385,15 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let soft_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("preview"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         let max_tile = limits.max_texture_dimension_2d.min(8192);
-        Ok(Gpu { adapter, format, device, queue, pipeline, view_layout_group, view_buffer, tile_layout, sampler, max_tile })
+        Ok(Gpu { adapter, format, device, queue, pipeline, view_layout_group, view_buffer, tile_layout, sampler, soft_sampler, max_tile })
     }
 
     fn configure(&mut self) {
@@ -350,7 +416,7 @@ impl Renderer {
             let mut x = 0;
             while x < img.width {
                 let tw = step.min(img.width - x);
-                self.tiles.push(gpu.make_tile(&img, x, y, tw, th));
+                self.tiles.push(gpu.make_tile(&img, x, y, tw, th, false));
                 x += tw;
             }
             y += th;
@@ -390,7 +456,12 @@ impl Renderer {
             });
             pass.set_pipeline(&gpu.pipeline);
             pass.set_bind_group(0, &gpu.view_layout_group, &[]);
-            for tile in &self.tiles {
+            let shown: &[Tile] = match (&self.original, &self.preview) {
+                (Some(t), _) if self.comparing => std::slice::from_ref(t),
+                (_, Some(t)) => std::slice::from_ref(t),
+                _ => &self.tiles,
+            };
+            for tile in shown {
                 pass.set_bind_group(1, &tile.bind_group, &[]);
                 pass.set_vertex_buffer(0, tile.vertices.slice(..));
                 pass.draw(0..6, 0..1);
@@ -402,7 +473,7 @@ impl Renderer {
 }
 
 impl Gpu {
-    fn make_tile(&self, img: &Image, x0: u32, y0: u32, w: u32, h: u32) -> Tile {
+    fn make_tile(&self, img: &Image, x0: u32, y0: u32, w: u32, h: u32, soft: bool) -> Tile {
         let levels = 32 - w.max(h).leading_zeros();
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tile"),
@@ -444,26 +515,32 @@ impl Gpu {
             layout: &self.tile_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(if soft { &self.soft_sampler } else { &self.sampler }) },
             ],
         });
-        let (x0f, y0f, x1f, y1f) = (x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32);
-        let quad = [
-            Vertex { pos: [x0f, y0f], uv: [0.0, 0.0] },
-            Vertex { pos: [x1f, y0f], uv: [1.0, 0.0] },
-            Vertex { pos: [x0f, y1f], uv: [0.0, 1.0] },
-            Vertex { pos: [x0f, y1f], uv: [0.0, 1.0] },
-            Vertex { pos: [x1f, y0f], uv: [1.0, 0.0] },
-            Vertex { pos: [x1f, y1f], uv: [1.0, 1.0] },
-        ];
         let vertices = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tile"),
-            size: std::mem::size_of_val(&quad) as u64,
+            size: 6 * std::mem::size_of::<Vertex>() as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.queue.write_buffer(&vertices, 0, bytemuck::cast_slice(&quad));
-        Tile { bind_group, vertices, texture, x0, y0, w, h, levels: stack }
+        let tile = Tile { bind_group, vertices, texture, x0, y0, w, h, levels: stack };
+        self.place(&tile, x0 as f32, y0 as f32, w as f32, h as f32);
+        tile
+    }
+
+    /// Legt fest, welches Rechteck im Bild die Kachel füllt.
+    fn place(&self, tile: &Tile, x0: f32, y0: f32, w: f32, h: f32) {
+        let (x1, y1) = (x0 + w, y0 + h);
+        let quad = [
+            Vertex { pos: [x0, y0], uv: [0.0, 0.0] },
+            Vertex { pos: [x1, y0], uv: [1.0, 0.0] },
+            Vertex { pos: [x0, y1], uv: [0.0, 1.0] },
+            Vertex { pos: [x0, y1], uv: [0.0, 1.0] },
+            Vertex { pos: [x1, y0], uv: [1.0, 0.0] },
+            Vertex { pos: [x1, y1], uv: [1.0, 1.0] },
+        ];
+        self.queue.write_buffer(&tile.vertices, 0, bytemuck::cast_slice(&quad));
     }
 
     /// Übernimmt den Teil von `p`, der in `tile` liegt, und rechnet die Mip-Stufen nur dort neu.

@@ -99,6 +99,37 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+impl Image {
+    /// Verkleinerte Kopie (wiederholt halbiert), längste Seite höchstens `max_side`.
+    pub fn reduced(&self, max_side: u32) -> Image {
+        let mut n = 1;
+        while self.width.max(self.height) / n > max_side {
+            n *= 2;
+        }
+        let (w, h) = ((self.width / n).max(1), (self.height / n).max(1));
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        let stride = self.width as usize * 4;
+        for y in 0..h {
+            for x in 0..w {
+                let (x0, x1) = (x * n, ((x + 1) * n).min(self.width));
+                let (y0, y1) = (y * n, ((y + 1) * n).min(self.height));
+                let mut sum = [0u32; 4];
+                for sy in y0..y1 {
+                    let row = sy as usize * stride;
+                    for p in self.rgba[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact(4) {
+                        for c in 0..4 {
+                            sum[c] += u32::from(p[c]);
+                        }
+                    }
+                }
+                let count = ((x1 - x0) * (y1 - y0)).max(1);
+                rgba.extend(sum.map(|v| ((v + count / 2) / count) as u8));
+            }
+        }
+        Image { width: w, height: h, rgba }
+    }
+}
+
 /// Öffnet eine Datei aus Bytes als einziges Dokument und rendert sie bandweise nach RGBA8.
 /// Bandweise heißt: nie eine volle Float-Kopie (bei 12 MP wären das ~190 MB).
 pub fn open_and_render(session: &mut Session, name: &str, bytes: &[u8]) -> Result<Image, String> {
@@ -156,6 +187,9 @@ pub fn state_json(session: &Session, last_render_ms: u128) -> String {
                 "selected": selected.contains(&l.id),
                 "hasMask": l.mask.is_some(),
                 "adjust": adjust_json(&l.content),
+                "text": text_json(&l.content, doc.resolution_dpi),
+                "fx": fx_json(l),
+                "bounds": bounds_json(l),
             })
         })
         .collect();
@@ -181,7 +215,69 @@ fn adjust_json(content: &photocraft_doc::LayerContent) -> serde_json::Value {
         A::HueSaturation { hue, saturation, lightness, .. } => serde_json::json!({"kind":"hueSaturation","hue":hue,"saturation":saturation,"lightness":lightness}),
         A::Exposure { exposure, offset, gamma } => serde_json::json!({"kind":"exposure","exposure":exposure,"offset":offset,"gamma":gamma}),
         A::Vibrance { vibrance, saturation, temperature, tint, .. } => serde_json::json!({"kind":"vibrance","vibrance":vibrance,"saturation":saturation,"temperature":temperature,"tint":tint}),
+        A::BlackWhite { .. } => serde_json::json!({"kind":"blackWhite"}),
         _ => serde_json::json!({"kind":"other"}),
+    }
+}
+
+fn hex(c: &photocraft_color::Color) -> String {
+    let [r, g, b] = c.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Text und Zeichenstil (erster Abschnitt) einer Textebene. `size` = Schriftgröße in Bildpunkten ohne, `scale` = Vergrößerung der Ebene.
+fn text_json(content: &photocraft_doc::LayerContent, dpi: f32) -> serde_json::Value {
+    let photocraft_doc::LayerContent::Text(t) = content else { return serde_json::Value::Null };
+    let run = t.runs.first().map(|r| &r.style);
+    let m = t.transform.m;
+    serde_json::json!({
+        "text": t.text,
+        "size": run.map_or(t.size_pt, |r| r.size_pt) * dpi / 72.0,
+        "scale": (m[0] * m[3] - m[1] * m[2]).abs().sqrt(),
+        "font": run.map_or(&t.font_family, |r| &r.font_family),
+        "color": hex(run.map_or(&t.color, |r| &r.color)),
+        "bold": run.is_some_and(|r| r.faux_bold),
+        "italic": run.is_some_and(|r| r.faux_italic),
+        "underline": run.is_some_and(|r| r.underline),
+        "strike": run.is_some_and(|r| r.strikethrough),
+    })
+}
+
+/// Eingeschaltete Effekte, die die App bearbeiten kann (gleiche Einheiten wie die Befehlsparameter).
+fn fx_json(l: &photocraft_doc::Layer) -> serde_json::Value {
+    use photocraft_doc::{Effect, FxPaint};
+    let mut out = serde_json::Map::new();
+    let paint = |p: &FxPaint| match p {
+        FxPaint::Color(c) => hex(c),
+        _ => "#ffffff".into(),
+    };
+    for e in l.effects.items.iter().filter(|_| l.effects.enabled) {
+        let (kind, v) = match e {
+            Effect::Stroke(s) if s.common.enabled => ("stroke", serde_json::json!({"color": paint(&s.paint), "size": s.size, "opacity": s.common.opacity * 100.0})),
+            Effect::DropShadow(s) if s.common.enabled => (
+                "dropShadow",
+                serde_json::json!({"color": hex(&s.color), "size": s.size, "distance": s.distance, "angle": s.angle, "opacity": s.common.opacity * 100.0}),
+            ),
+            Effect::OuterGlow(g) if g.common.enabled => (
+                "outerGlow",
+                serde_json::json!({"color": paint(&g.paint), "size": g.size, "spread": g.spread * 100.0, "opacity": g.common.opacity * 100.0}),
+            ),
+            _ => continue,
+        };
+        out.entry(kind).or_insert(v);
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Lage einer Text- oder eingefügten Ebene im Bild: `[x0, y0, x1, y1]`.
+fn bounds_json(l: &photocraft_doc::Layer) -> serde_json::Value {
+    use photocraft_doc::LayerContent as C;
+    if !matches!(l.content, C::Text(_) | C::Smart(_)) {
+        return serde_json::Value::Null;
+    }
+    match l.surface().map(photocraft_compose::bounds::content_bounds) {
+        Some(b) if !b.is_empty() => serde_json::json!([b.x0, b.y0, b.x1, b.y1]),
+        _ => serde_json::Value::Null,
     }
 }
 

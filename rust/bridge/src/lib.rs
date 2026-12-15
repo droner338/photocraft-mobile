@@ -4,6 +4,7 @@
 //! - `render`: GPU-Canvas über wgpu/Vulkan (nur Android)
 
 pub mod engine;
+pub mod live;
 
 /// Schreibt Panics (auch aus dem Render-Thread) ins Android-Log, Tag „PhotoCraft“.
 #[cfg(target_os = "android")]
@@ -88,10 +89,14 @@ mod jni_api {
             }
         };
         let start = Instant::now();
-        let result = engine::run(move |s| engine::open_and_render(s, &name, &bytes)).and_then(|r| r);
+        let result = engine::run(move |s| {
+            LIVE.with_borrow_mut(|l| *l = None);
+            engine::open_and_render(s, &name, &bytes)
+        }).and_then(|r| r);
         match result {
             Ok(img) => {
                 let info = [img.width as i32, img.height as i32, start.elapsed().as_millis() as i32];
+                render::send(Cmd::Original(img.reduced(2048)));
                 render::send(Cmd::Image(img));
                 match env.new_int_array(3) {
                     Ok(arr) => {
@@ -166,6 +171,9 @@ mod jni_api {
         let result = engine::run(move |s| {
             let start = Instant::now();
             let redraw = engine::command(s, &id, &params)?;
+            if s.active().is_none() {
+                LIVE.with_borrow_mut(|l| *l = None); // Dokument geschlossen: Speicher freigeben
+            }
             let ms = start.elapsed().as_millis();
             Ok::<_, String>((redraw, ms))
         })
@@ -185,6 +193,50 @@ mod jni_api {
                 std::ptr::null_mut()
             }
         }
+    }
+
+    thread_local! {
+        /// Verkleinerte Kopie für die Live-Vorschau; lebt nur auf dem Engine-Thread.
+        static LIVE: std::cell::RefCell<Option<crate::live::Live>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Zeigt das Ergebnis der Schritte (JSON, siehe `live`), ohne das Dokument zu ändern.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_preview(mut env: JNIEnv, _c: JClass, steps: JString) {
+        let steps = string(&mut env, &steps);
+        match engine::run(move |s| LIVE.with_borrow_mut(|l| crate::live::preview(s, l, &steps))).and_then(|r| r) {
+            Ok(img) => render::send(Cmd::Preview(Some(img))),
+            Err(e) => throw(&mut env, &e),
+        }
+    }
+
+    /// Vorschau wegnehmen: das echte Bild ist wieder zu sehen.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_clearPreview(_env: JNIEnv, _c: JClass) {
+        render::send(Cmd::Preview(None));
+    }
+
+    /// Führt die Schritte im Dokument aus (ein Rückgängig-Schritt) und gibt den neuen Zustand als JSON zurück.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_apply(mut env: JNIEnv, _c: JClass, steps: JString) -> jstring {
+        let steps = string(&mut env, &steps);
+        match engine::run(move |s| crate::live::apply(s, &steps)).and_then(|r| r) {
+            Ok(img) => {
+                render::send(Cmd::Image(img));
+                Java_app_photocraft_mobile_NativeEngine_state(env, _c)
+            }
+            Err(e) => {
+                render::send(Cmd::Preview(None));
+                throw(&mut env, &e);
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// `on`: das Bild, wie es beim Öffnen war, statt des bearbeiteten zeigen.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_compare(_env: JNIEnv, _c: JClass, on: jni::sys::jboolean) {
+        render::send(Cmd::Compare(on != 0));
     }
 
     /// Abfrage ohne Neuzeichnen, Ergebnis als JSON.

@@ -32,6 +32,17 @@ object NativeEngine {
     /** Führt einen Engine-Befehl aus, zeichnet neu, gibt den neuen Zustand als JSON zurück. Blockiert. */
     external fun command(id: String, paramsJson: String): String
 
+    /** Zeigt das Ergebnis der Schritte (JSON-Liste, siehe LiveEdit) als Vorschau, ohne das Dokument zu ändern. Blockiert. */
+    external fun preview(stepsJson: String)
+
+    external fun clearPreview()
+
+    /** Führt die Schritte als einen Rückgängig-Schritt aus; Ergebnis wie [command]. Blockiert. */
+    external fun apply(stepsJson: String): String
+
+    /** Vorher/Nachher: bei true das Bild wie beim Öffnen zeigen. */
+    external fun compare(on: Boolean)
+
     /** Abfrage ohne Neuzeichnen (z. B. `type.info`), Ergebnis als JSON. Blockiert. */
     external fun query(id: String, paramsJson: String): String
 

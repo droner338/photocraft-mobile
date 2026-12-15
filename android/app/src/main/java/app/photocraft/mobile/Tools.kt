@@ -60,6 +60,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.Icon
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.roundToInt
 
 /** Farben für Pinsel und Text. */
@@ -73,17 +87,68 @@ fun Color.hex(): String {
     return "#${c(red)}${c(green)}${c(blue)}"
 }
 
+/** Farbauswahl; mit [onNone] steht „aus“ vorn. Der bunte Kreis öffnet den freien Farbwähler. */
 @Composable
-fun ColorRow(selected: Color, onPick: (Color) -> Unit) {
+fun ColorRow(selected: Color?, onNone: (() -> Unit)? = null, onPick: (Color) -> Unit) {
+    var picker by remember { mutableStateOf(false) }
+    val primary = MaterialTheme.colorScheme.primary
+    fun ring(on: Boolean) = Modifier.size(34.dp).border(if (on) 3.dp else 1.dp, if (on) primary else Color(0x33000000), CircleShape).padding(3.dp).clip(CircleShape)
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        SWATCHES.forEach { c ->
-            val ring = if (c == selected) MaterialTheme.colorScheme.primary else Color(0x33000000)
-            Box(
-                Modifier.size(34.dp).border(if (c == selected) 3.dp else 1.dp, ring, CircleShape).padding(3.dp)
-                    .background(c, CircleShape).clickable { onPick(c) },
-            )
+        if (onNone != null) {
+            Box(ring(selected == null).clickable(onClick = onNone), contentAlignment = Alignment.Center) { Icon(Icons.Outlined.Block, "Aus", Modifier.size(22.dp)) }
+        }
+        Box(
+            ring(selected != null && selected !in SWATCHES)
+                .background(Brush.sweepGradient(listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)))
+                .semantics { contentDescription = "Eigene Farbe" }.clickable { picker = true },
+        )
+        SWATCHES.forEach { c -> Box(ring(c == selected).background(c).clickable { onPick(c) }) }
+    }
+    if (picker) ColorPicker(selected ?: Color.Red, onDismiss = { picker = false }) { picker = false; onPick(it) }
+}
+
+/** Freier Farbwähler: Feld für Sättigung und Helligkeit, darunter der Farbton. */
+@Composable
+private fun ColorPicker(initial: Color, onDismiss: () -> Unit, onOk: (Color) -> Unit) {
+    val start = remember { FloatArray(3).also { android.graphics.Color.colorToHSV(initial.toArgb(), it) } }
+    var h by remember { mutableFloatStateOf(start[0]) }
+    var s by remember { mutableFloatStateOf(start[1]) }
+    var v by remember { mutableFloatStateOf(start[2]) }
+    fun Modifier.drag(on: (x: Float, y: Float) -> Unit) = pointerInput(Unit) {
+        awaitEachGesture {
+            var c = awaitFirstDown()
+            while (c.pressed) {
+                on((c.position.x / size.width).coerceIn(0f, 1f), (c.position.y / size.height).coerceIn(0f, 1f))
+                c.consume()
+                c = awaitPointerEvent().changes.firstOrNull { it.id == c.id } ?: break
+            }
         }
     }
+    val color = Color.hsv(h.coerceIn(0f, 360f), s, v)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Farbe") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Canvas(Modifier.fillMaxWidth().height(200.dp).drag { x, y -> s = x; v = 1f - y }) {
+                    drawRect(Brush.horizontalGradient(listOf(Color.White, Color.hsv(h, 1f, 1f))))
+                    drawRect(Brush.verticalGradient(listOf(Color.Transparent, Color.Black)))
+                    val at = Offset(s * size.width, (1f - v) * size.height)
+                    drawCircle(Color.Black, 12.dp.toPx(), at, style = Stroke(1.dp.toPx()))
+                    drawCircle(Color.White, 10.dp.toPx(), at, style = Stroke(3.dp.toPx()))
+                }
+                Canvas(Modifier.fillMaxWidth().height(32.dp).drag { x, _ -> h = (x * 360f).coerceAtMost(359.9f) }) {
+                    drawRect(Brush.horizontalGradient((0..6).map { Color.hsv(it * 60f % 360f, 1f, 1f) }))
+                    val x = h / 360f * size.width
+                    drawLine(Color.White, Offset(x, 0f), Offset(x, size.height), 5.dp.toPx())
+                    drawLine(Color.Black, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                }
+                Box(Modifier.fillMaxWidth().height(36.dp).background(color, MaterialTheme.shapes.small).border(1.dp, Color(0x33000000), MaterialTheme.shapes.small))
+            }
+        },
+        confirmButton = { TextButton(onClick = { onOk(Color(color.toArgb())) }) { Text("OK") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
+    )
 }
 
 /** Beschrifteter Regler; [onDone] beim Loslassen (ein Rückgängig-Schritt pro Bewegung). */
@@ -150,18 +215,19 @@ fun ImageSheet(doc: DocInfo, onDismiss: () -> Unit, onCrop: () -> Unit, run: (St
 
 // ---------------------------------------------------------------- Filter (Korrekturebenen und Bildfilter)
 
-data class AdjustSlider(val key: String, val german: String, val range: ClosedFloatingPointRange<Float>, val decimals: Int = 0)
+data class AdjustSlider(val key: String, val german: String, val range: ClosedFloatingPointRange<Float>, val decimals: Int = 0, val default: Float = 0f)
 
-/** Eintrag im Filter-Tab: [kind] = Korrekturebene (jederzeit änderbar), sonst Bildfilter [filter] auf die aktive Ebene. */
+/** Eintrag im Filter-Tab: [kind] = Korrekturebene (jederzeit änderbar), sonst Bildfilter zur Auswahl ([effects]). */
 data class FilterItem(
     val german: String,
     val icon: ImageVector,
     val kind: String? = null,
     val sliders: List<AdjustSlider> = emptyList(),
-    val filter: String? = null,
+    val effects: List<EffectKind> = emptyList(),
 )
 
 val FILTER_ITEMS = listOf(
+    FilterItem("Blur", Icons.Outlined.BlurOn, effects = BLUR_KINDS),
     FilterItem("Helligkeit", Icons.Outlined.LightMode, "brightnessContrast", listOf(
         AdjustSlider("brightness", "Helligkeit", -150f..150f), AdjustSlider("contrast", "Kontrast", -50f..100f))),
     FilterItem("Farbe", Icons.Outlined.Palette, "hueSaturation", listOf(
@@ -172,48 +238,50 @@ val FILTER_ITEMS = listOf(
         AdjustSlider("vibrance", "Dynamik", -100f..100f), AdjustSlider("saturation", "Sättigung", -100f..100f))),
     FilterItem("Belichtung", Icons.Outlined.Exposure, "exposure", listOf(
         AdjustSlider("exposure", "Belichtung", -5f..5f, 2), AdjustSlider("offset", "Versatz", -0.5f..0.5f, 3),
-        AdjustSlider("gamma", "Gamma", 0.1f..3f, 2))),
+        AdjustSlider("gamma", "Gamma", 0.1f..3f, 2, 1f))),
     FilterItem("Schwarzweiß", Icons.Outlined.FilterBAndW, "blackWhite"),
-    FilterItem("Weich", Icons.Outlined.BlurOn, filter = "filter.blur.gaussianBlur", sliders = listOf(AdjustSlider("radius", "Radius", 0.5f..40f, 1))),
-    FilterItem("Körnung", Icons.Outlined.Grain, filter = "filter.noise.addNoise", sliders = listOf(AdjustSlider("amount", "Stärke", 1f..40f))),
+    FilterItem("Körnung", Icons.Outlined.Grain, effects = GRAIN_KINDS),
 )
 
 private fun num(v: Float, decimals: Int) = if (decimals == 0) v.roundToInt().toString() else "%.${decimals}f".format(java.util.Locale.ROOT, v)
 
-/** Regler für einen Filter-Eintrag, unten im Editor statt eines Fensters. */
+/** Korrekturebene dieser Art: die aktive, sonst die oberste. */
+private fun adjustLayer(item: FilterItem, doc: DocInfo): LayerItem? {
+    fun LayerItem.fits() = adjust?.optString("kind") == item.kind
+    return doc.active?.takeIf { it.fits() } ?: doc.layers.firstOrNull { it.fits() }
+}
+
+/** Setzt [key] auf der Korrekturebene; legt sie vorher an, wenn es sie noch nicht gibt. */
+private fun adjustSteps(item: FilterItem, doc: DocInfo, key: String? = null, value: String = ""): JSONArray {
+    val layer = adjustLayer(item, doc)
+    return steps(
+        if (layer == null) step("layer.newAdjustmentLayer.${item.kind}", JSONObject().put("name", item.german)) else null,
+        key?.let { step("layer.setAdjustment", JSONObject().apply { if (layer != null) put("layer", layer.id) }.put(it, value.toDouble())) },
+    )
+}
+
+/** Regler für eine Farbkorrektur, unten im Editor statt eines Fensters. Wirkt schon beim Schieben. */
 @Composable
-fun FilterPanel(item: FilterItem, doc: DocInfo, run: (String, String) -> Unit, onAdjust: (item: FilterItem, layer: Long?, key: String, value: String) -> Unit, onDone: () -> Unit) {
-    // Korrekturebene dieser Art: die aktive, sonst die oberste.
-    val layer = item.kind?.let { k -> doc.active?.takeIf { it.adjust?.optString("kind") == k } ?: doc.layers.firstOrNull { it.adjust?.optString("kind") == k } }
+fun FilterPanel(item: FilterItem, doc: DocInfo, run: (String, String) -> Unit, live: LiveEdit, onDone: () -> Unit) {
+    val layer = adjustLayer(item, doc)
+    val now by rememberUpdatedState(doc)
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(item.german, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
             if (layer != null) TextButton(onClick = { run("layer.delete", """{"layer":${layer.id}}""") }) { Text("Entfernen") }
             TextButton(onClick = onDone) { Text("Fertig") }
         }
-        if (item.kind != null) {
-            if (item.sliders.isEmpty()) {
-                Text(
-                    if (layer != null) "Ist aktiv. „Entfernen“ nimmt es wieder weg." else "Tippe auf „Anwenden“.",
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (layer == null) TextButton(onClick = { run("layer.newAdjustmentLayer.${item.kind}", """{"name":"${item.german}"}""") }) { Text("Anwenden") }
-            }
-            item.sliders.forEach { s ->
-                val v = layer?.adjust?.optDouble(s.key, 0.0)?.toFloat() ?: 0f
-                LabeledSlider(s.german, v, s.range, { num(it, s.decimals) }) { nv -> onAdjust(item, layer?.id, s.key, num(nv, s.decimals)) }
-            }
-        } else {
-            var values by remember(item) { mutableStateOf(item.sliders.associate { it.key to (it.range.start + it.range.endInclusive) / 6f }) }
-            item.sliders.forEach { s ->
-                LabeledSlider(s.german, values[s.key]!!, s.range, { num(it, s.decimals) }, onChange = { values = values + (s.key to it) }) { values = values + (s.key to it) }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Wirkt auf: ${doc.active?.name ?: "–"}", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                TextButton(onClick = {
-                    val extra = if (item.filter == "filter.noise.addNoise") ""","monochromatic":true""" else ""
-                    run(item.filter!!, values.entries.joinToString(",", "{", "$extra}") { (k, v) -> "\"$k\":${num(v, 2)}" })
-                }) { Text("Anwenden") }
+        if (item.sliders.isEmpty()) {
+            Text(
+                if (layer != null) "Ist aktiv. „Entfernen“ nimmt es wieder weg." else "Tippe auf „Anwenden“.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (layer == null) TextButton(onClick = { live.commit({ adjustSteps(item, now) }) }, enabled = !live.busy) { Text("Anwenden") }
+        }
+        item.sliders.forEach { s ->
+            val v = layer?.adjust?.optDouble(s.key, s.default.toDouble())?.toFloat() ?: s.default
+            LabeledSlider(s.german, v, s.range, { num(it, s.decimals) }, onChange = { nv -> live.preview { adjustSteps(item, now, s.key, num(nv, s.decimals)) } }) { nv ->
+                live.commit({ adjustSteps(item, now, s.key, num(nv, s.decimals)) })
             }
         }
     }
@@ -275,111 +343,4 @@ fun PaintPanel(brush: BrushState, doc: DocInfo, maxSize: Float, run: (String, St
             TextButton(onClick = onDone) { Text("Fertig") }
         }
     }
-}
-
-// ---------------------------------------------------------------- Text
-
-/** Ergebnis des Text-Dialogs. [font] null = Standardschrift. */
-data class TextSpec(
-    val text: String, val sizePx: Float, val color: Color, val font: String?, val opacity: Float,
-    val bold: Boolean = false, val italic: Boolean = false, val underline: Boolean = false, val strike: Boolean = false,
-)
-
-/** Eingabe für neuen oder geänderten Text. Größe in Bildpixeln. */
-@Composable
-fun TextDialog(
-    title: String,
-    initial: TextSpec,
-    maxSize: Float,
-    onDismiss: () -> Unit,
-    onOk: (TextSpec) -> Unit,
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var text by remember { mutableStateOf(initial.text) }
-    var size by remember { mutableFloatStateOf(initial.sizePx) }
-    var color by remember { mutableStateOf(initial.color) }
-    var font by remember { mutableStateOf(initial.font) }
-    var opacity by remember { mutableFloatStateOf(initial.opacity * 100f) }
-    var bold by remember { mutableStateOf(initial.bold) }
-    var italic by remember { mutableStateOf(initial.italic) }
-    var underline by remember { mutableStateOf(initial.underline) }
-    var strike by remember { mutableStateOf(initial.strike) }
-    var families by remember { mutableStateOf<List<FontChoice>>(emptyList()) }
-    var menu by remember { mutableStateOf(false) }
-    var note by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) { families = withContext(Dispatchers.Default) { FontStore.families(context) } }
-
-    val pickFont = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        note = "Lade Schrift …"
-        scope.launch {
-            note = try {
-                val name = withContext(Dispatchers.IO) {
-                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: "schrift.ttf"
-                }
-                val names = withContext(Dispatchers.IO) { FontStore.import(context, uri, name) }
-                families = withContext(Dispatchers.Default) { FontStore.families(context) }
-                font = names.first()
-                "„${names.first()}“ geladen"
-            } catch (t: Throwable) {
-                "Fehler: ${t.message ?: t}"
-            }
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                val tf = families.firstOrNull { it.name == font }?.typeface
-                OutlinedTextField(
-                    value = text, onValueChange = { text = it }, label = { Text("Text") }, modifier = Modifier.fillMaxWidth(),
-                    textStyle = LocalTextStyle.current.copy(
-                        fontFamily = tf?.let { FontFamily(it) },
-                        fontWeight = if (bold) FontWeight.Bold else null,
-                        fontStyle = if (italic) FontStyle.Italic else null,
-                        textDecoration = TextDecoration.combine(listOfNotNull(TextDecoration.Underline.takeIf { underline }, TextDecoration.LineThrough.takeIf { strike })),
-                    ),
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Schrift", Modifier.width(104.dp), style = MaterialTheme.typography.bodyMedium)
-                    Box(Modifier.weight(1f)) {
-                        OutlinedButton(onClick = { menu = true }, modifier = Modifier.fillMaxWidth()) {
-                            Text(font ?: "Standard", maxLines = 1, fontFamily = tf?.let { FontFamily(it) })
-                        }
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, modifier = Modifier.heightIn(max = 360.dp)) {
-                            DropdownMenuItem(text = { Text("+ Schrift laden (TTF, OTF, ZIP) …") }, onClick = {
-                                menu = false
-                                pickFont.launch(arrayOf("*/*"))
-                            })
-                            DropdownMenuItem(text = { Text("Standard") }, onClick = { menu = false; font = null })
-                            families.forEach { f ->
-                                DropdownMenuItem(
-                                    text = { Text(if (f.custom) "★ ${f.name}" else f.name, fontFamily = f.typeface?.let { FontFamily(it) }) },
-                                    onClick = { menu = false; font = f.name },
-                                )
-                            }
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    @Composable
-                    fun StyleChip(on: Boolean, label: String, desc: String, style: androidx.compose.ui.text.TextStyle, toggle: () -> Unit) =
-                        FilterChip(selected = on, onClick = toggle, label = { Text(label, style = style) }, modifier = Modifier.semantics { contentDescription = desc })
-                    StyleChip(bold, "F", "Fett", LocalTextStyle.current.copy(fontWeight = FontWeight.Bold)) { bold = !bold }
-                    StyleChip(italic, "K", "Kursiv", LocalTextStyle.current.copy(fontStyle = FontStyle.Italic)) { italic = !italic }
-                    StyleChip(underline, "U", "Unterstrichen", LocalTextStyle.current.copy(textDecoration = TextDecoration.Underline)) { underline = !underline }
-                    StyleChip(strike, "S", "Durchgestrichen", LocalTextStyle.current.copy(textDecoration = TextDecoration.LineThrough)) { strike = !strike }
-                }
-                if (note.isNotEmpty()) Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                LabeledSlider("Größe", size, 8f..maxSize, { "${it.roundToInt()} px" }, onChange = { size = it }) { size = it }
-                LabeledSlider("Deckkraft", opacity, 1f..100f, { "${it.roundToInt()} %" }, onChange = { opacity = it }) { opacity = it }
-                ColorRow(color) { color = it }
-            }
-        },
-        confirmButton = { TextButton(onClick = { onOk(TextSpec(text, size, color, font, opacity / 100f, bold, italic, underline, strike)) }, enabled = text.isNotBlank()) { Text("OK") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Abbrechen") } },
-    )
 }

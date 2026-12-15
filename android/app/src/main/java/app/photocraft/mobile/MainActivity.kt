@@ -91,12 +91,14 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.positionChange
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import kotlin.math.atan2
 import kotlin.math.roundToInt
 import kotlin.math.max
 import kotlin.math.min
@@ -205,6 +207,17 @@ private class CanvasView {
     fun toDoc(p: Offset) = Offset((p.x - ox) / scale, (p.y - oy) / scale)
     fun toScreen(p: Offset) = Offset(p.x * scale + ox, p.y * scale + oy)
 
+    /** Rahmen um [b] (Bildpunkte) auf dem Schirm; die Griffe an den Ecken bleiben immer erreichbar. */
+    fun frame(b: Rect): Rect {
+        val tl = toScreen(b.topLeft)
+        val br = toScreen(b.bottomRight)
+        val m = 40f
+        return Rect(
+            (tl.x - 16f).coerceIn(m, max(m, viewW - 4 * m)), (tl.y - 16f).coerceIn(m, max(m, viewH - 4 * m)),
+            (br.x + 16f).coerceIn(4 * m, max(4 * m, viewW - m)), (br.y + 16f).coerceIn(4 * m, max(4 * m, viewH - m)),
+        )
+    }
+
     fun push() {
         NativeEngine.setView(scale, ox, oy)
         tick++
@@ -225,6 +238,9 @@ private enum class Tool { View, Crop, Paint, Text, Move }
 /** Meldung nach dem Speichern über den Download-Knopf (als Popup angezeigt). */
 private const val SAVED_MSG = "saved"
 private const val SHARED_MSG = "shared"
+
+/** So lange den Finger ruhig halten, bis das Vorher-Bild erscheint. */
+private const val HOLD_MS = 280L
 
 /** Hintergrund um das Bild (wie die Löschfarbe im Renderer). */
 private val CANVAS_BG = Color(0xFFF4F2F4)
@@ -279,8 +295,10 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     val strokePts = remember { ArrayList<FloatArray>() }
     var crop by remember { mutableStateOf(Rect.Zero) }
     var textAt by remember { mutableStateOf<Offset?>(null) }
-    var textEdit by remember { mutableStateOf<Pair<Long, TextSpec>?>(null) }
-    var lastText by remember { mutableStateOf(TextSpec("", 0f, Color.White, null, 1f)) }
+    var textEdit by remember { mutableStateOf<LayerItem?>(null) }
+    var look by remember { mutableStateOf(TextLook()) }
+    val effect = remember { EffectState() }
+    var comparing by remember { mutableStateOf(false) }
     var fileName by remember { mutableStateOf("bild") }
     var showExport by remember { mutableStateOf(false) }
     var bigFile by remember { mutableStateOf<Pair<Uri, Long>?>(null) }
@@ -308,6 +326,17 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         }
     }
     val run: (String, String) -> Unit = { id, params -> runThen(id, params) {} }
+
+    // Live-Vorschau für Farbkorrekturen, Blur und Text.
+    val live = remember {
+        LiveEdit(scope, onState = { adopt(it) }) { lastAction = "Fehler: ${germanError(it.message ?: it.toString())}" }
+    }
+
+    /** Offenes Filter-Bedienfeld schließen; ein nicht übernommener Effekt verschwindet wieder. */
+    fun closeFilter() {
+        if (filterItem?.kind == null) live.cancel()
+        filterItem = null
+    }
 
     fun sendStroke() {
         if (strokePts.isEmpty()) return
@@ -373,21 +402,14 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     }.getOrNull()
     fun textLayerAt(p: Offset) = layerAt(p, true)
 
-    /** Öffnet den Bearbeiten-Dialog für die Textebene [id] (und wählt sie aus). */
-    fun editText(id: Long) {
-        scope.launch {
-            try {
-                if (doc?.active?.id != id) adopt(DocInfo.parse(withContext(Dispatchers.Default) { NativeEngine.command("layer.select", """{"layer":$id}""") }))
-                val d = doc ?: return@launch
-                val layer = d.layers.firstOrNull { it.id == id } ?: return@launch
-                val info = JSONObject(withContext(Dispatchers.Default) { NativeEngine.query("type.info", """{"layer":$id}""") })
-                val pt = findNumber(info, "size_pt") ?: 48f
-                textEdit = id to TextSpec(info.optString("text"), pt * d.resolution / 72f, lastText.color, findString(info, "font_family"), layer.opacity / 100f,
-                    findBool(info, "faux_bold"), findBool(info, "faux_italic"), findBool(info, "underline"), findBool(info, "strikethrough"))
-            } catch (t: Throwable) {
-                lastAction = "Fehler: ${t.message ?: t}"
-            }
-        }
+    /** Textauswahl aufheben: das Foto (unterste Ebene) wird wieder die gewählte Ebene. */
+    fun deselect() {
+        doc?.layers?.lastOrNull()?.let { run("layer.select", """{"layer":${it.id}}""") }
+    }
+
+    /** Die Ebene, die auf dem Bild mit Rahmen und Griffen angefasst werden kann. */
+    fun framed(): LayerItem? = doc?.active?.takeIf {
+        it.bounds != null && ((tool == Tool.Text && it.text != null) || (tool == Tool.Move && it.text == null))
     }
 
     // Text ziehen, drehen, skalieren: Änderungen sammeln und nacheinander senden; ein gemeinsamer
@@ -468,7 +490,9 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
     BackHandler(enabled = doc != null) {
         when {
             tool != Tool.View && tool != Tool.Text && tool != Tool.Move -> tool = Tool.View
-            filterItem != null -> filterItem = null
+            live.busy -> {}
+            filterItem != null -> closeFilter()
+            tool == Tool.Text && doc?.active?.text != null -> deselect()
             doc?.canUndo == true -> discard.value = true
             else -> close()
         }
@@ -531,14 +555,16 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
         // Kopfleiste: zurück · rückgängig · wiederholen · Ebenen · herunterladen
+        // Solange ein Effekt noch nicht übernommen ist, zählen nur ✓ und ✕.
+        val open = filterItem?.effects?.isNotEmpty() == true
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { if (d.canUndo) discard.value = true else close() }) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Zurück zur Galerie") }
+            IconButton(onClick = { if (open) closeFilter() else if (d.canUndo) discard.value = true else close() }, enabled = !live.busy) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Zurück zur Galerie") }
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = { run("edit.undo", "{}") }, enabled = d.canUndo) { Icon(Icons.AutoMirrored.Outlined.Undo, "Rückgängig") }
-            IconButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo) { Icon(Icons.AutoMirrored.Outlined.Redo, "Wiederholen") }
-            IconButton(onClick = { showLayers = true }) { Icon(Icons.Outlined.Layers, "Ebenen") }
-            IconButton(onClick = { showExport = true }) { Icon(Icons.Outlined.Share, "Teilen / andere Formate") }
-            IconButton(onClick = { quickSave() }, enabled = !saving) {
+            IconButton(onClick = { run("edit.undo", "{}") }, enabled = d.canUndo && !open) { Icon(Icons.AutoMirrored.Outlined.Undo, "Rückgängig") }
+            IconButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo && !open) { Icon(Icons.AutoMirrored.Outlined.Redo, "Wiederholen") }
+            IconButton(onClick = { showLayers = true }, enabled = !open) { Icon(Icons.Outlined.Layers, "Ebenen") }
+            IconButton(onClick = { showExport = true }, enabled = !open) { Icon(Icons.Outlined.Share, "Teilen / andere Formate") }
+            IconButton(onClick = { quickSave() }, enabled = !saving && !open) {
                 if (saving) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Outlined.FileDownload, "Als PNG speichern")
             }
@@ -576,6 +602,33 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                             view.viewH = it.height.toFloat()
                             if (wasFit && view.imageW > 0f) view.fit()
                         }
+                        .pointerInput(Unit) {
+                            // Gedrückt halten: das Bild wie beim Öffnen zeigen, bis der Finger hochgeht.
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                if (tool == Tool.Paint || tool == Tool.Crop || doc == null) return@awaitEachGesture
+                                val other = withTimeoutOrNull(HOLD_MS) {
+                                    while (true) {
+                                        val e = awaitPointerEvent(PointerEventPass.Initial)
+                                        val c = e.changes.firstOrNull { it.id == down.id }
+                                        if (c == null || !c.pressed || e.changes.size > 1 || (c.position - down.position).getDistance() > viewConfiguration.touchSlop) break
+                                    }
+                                    true
+                                }
+                                if (other != null) return@awaitEachGesture
+                                comparing = true
+                                NativeEngine.compare(true)
+                                try {
+                                    do {
+                                        val e = awaitPointerEvent(PointerEventPass.Initial)
+                                        e.changes.forEach { it.consume() }
+                                    } while (e.changes.any { it.pressed })
+                                } finally {
+                                    NativeEngine.compare(false)
+                                    comparing = false
+                                }
+                            }
+                        }
                         .pointerInput(tool) {
                             // Zwei Finger: immer zoomen und verschieben. Ein Finger: je nach Werkzeug malen,
                             // Freistellrahmen ziehen oder (nach der Berührungstoleranz) verschieben.
@@ -585,8 +638,14 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 var drawing = tool == Tool.Paint && doc != null
                                 var grip = CropGrip.None
+                                // Griff unten rechts am Rahmen: mit einem Finger drehen und vergrößern.
+                                val frame = framed()
+                                val box = frame?.let { view.frame(it.bounds!!) }
+                                val handle = box != null && (down.position - box.bottomRight).getDistance() < 28.dp.toPx()
                                 val moving: Long? = when {
                                     doc == null -> null
+                                    handle -> frame?.id
+                                    box != null && (down.position - box.topLeft).getDistance() < 28.dp.toPx() -> null
                                     tool == Tool.Text -> textLayerAt(view.toDoc(down.position))
                                     tool == Tool.Move -> layerAt(view.toDoc(down.position), false)
                                     else -> null
@@ -598,6 +657,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                     mover.scale = 1f
                                 }
                                 var moved = 0f
+                                var picked = false
                                 if (tool == Tool.Crop) {
                                     val tl = view.toScreen(crop.topLeft)
                                     val br = view.toScreen(crop.bottomRight)
@@ -624,7 +684,9 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                 do {
                                     val event = awaitPointerEvent()
                                     val fingers = event.changes.count { it.pressed }
-                                    if (fingers >= 2 && moving != null) {
+                                    if (comparing) {
+                                        // Vorher-Ansicht: nichts bewegen.
+                                    } else if (fingers >= 2 && moving != null) {
                                         // Zwei Finger auf einem Text: drehen, vergrößern, verschieben.
                                         mover.pending += event.calculatePan() / view.scale
                                         mover.rotation += event.calculateRotation()
@@ -648,7 +710,24 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                             val step = c.positionChange()
                                             moved += step.getDistance()
                                             // Erst ab der Berührungstoleranz verschieben, sonst bleibt es ein Tipp (= bearbeiten).
-                                            if (moved > slop) {
+                                            if (handle && box != null) {
+                                                val from = c.previousPosition - box.center
+                                                val to = c.position - box.center
+                                                if (moved > slop && from.getDistance() > 1f && to.getDistance() > 1f) {
+                                                    mover.scale *= to.getDistance() / from.getDistance()
+                                                    var turn = Math.toDegrees((atan2(to.y, to.x) - atan2(from.y, from.x)).toDouble()).toFloat()
+                                                    if (turn > 180f) turn -= 360f else if (turn < -180f) turn += 360f
+                                                    mover.rotation += turn
+                                                    pumpMove(mv)
+                                                }
+                                                c.consume()
+                                            } else if (moved > slop) {
+                                                if (tool == Tool.Text || tool == Tool.Move) {
+                                                    if (doc?.active?.id != mv && !picked) {
+                                                        picked = true
+                                                        run("layer.select", """{"layer":$mv}""")
+                                                    }
+                                                }
                                                 mover.pending += step / view.scale
                                                 pumpMove(mv)
                                                 c.consume()
@@ -693,10 +772,35 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                                 Tool.Paint -> {}
                                 Tool.Text -> detectTapGestures(onTap = {
                                     val p = view.toDoc(it)
+                                    val frame = framed()
                                     val id = textLayerAt(p)
-                                    if (id != null) editText(id) else textAt = p
+                                    when {
+                                        frame != null && (it - view.frame(frame.bounds!!).topLeft).getDistance() < 28.dp.toPx() -> run("layer.delete", """{"layer":${frame.id}}""")
+                                        id != null && id == frame?.id -> textEdit = frame // schon gewählt: Text ändern
+                                        id != null -> run("layer.select", """{"layer":$id}""")
+                                        frame != null -> deselect()
+                                        else -> textAt = p
+                                    }
                                 })
-                                else -> detectTapGestures(onDoubleTap = { view.toggleZoom(it) })
+                                Tool.Move -> detectTapGestures(onTap = {
+                                    val frame = framed()
+                                    val id = layerAt(view.toDoc(it), false)
+                                    when {
+                                        frame != null && (it - view.frame(frame.bounds!!).topLeft).getDistance() < 28.dp.toPx() -> run("layer.delete", """{"layer":${frame.id}}""")
+                                        id != null -> run("layer.select", """{"layer":$id}""")
+                                        frame != null -> deselect()
+                                    }
+                                })
+                                else -> detectTapGestures(
+                                    onTap = {
+                                        // Effekte mit Mittelpunkt: Tippen setzt die Mitte.
+                                        if (filterItem?.effects?.isNotEmpty() == true && effect.kind.centered && view.imageW > 0f) {
+                                            val p = view.toDoc(it)
+                                            effect.center = Offset((p.x / view.imageW).coerceIn(0f, 1f), (p.y / view.imageH).coerceIn(0f, 1f))
+                                        }
+                                    },
+                                    onDoubleTap = { view.toggleZoom(it) },
+                                )
                             }
                         },
                 )
@@ -712,6 +816,34 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 drawRect(bg, Offset(0f, br.y), Size(size.width, (size.height - br.y).coerceAtLeast(0f)))
                 drawRect(bg, Offset(0f, tl.y), Size(tl.x.coerceAtLeast(0f), br.y - tl.y))
                 drawRect(bg, Offset(br.x, tl.y), Size((size.width - br.x).coerceAtLeast(0f), br.y - tl.y))
+            }
+            if (!comparing) framed()?.let { l ->
+                val b = view.frame(l.bounds!!)
+                val pink = Color(0xFFD9508A)
+                drawRect(Color.White, b.topLeft, b.size, style = Stroke(3.dp.toPx()))
+                drawRect(pink, b.topLeft, b.size, style = Stroke(1.5.dp.toPx()))
+                val r = 12.dp.toPx()
+                val arm = 4.5.dp.toPx()
+                val line = 2.dp.toPx()
+                // Oben links: löschen. Unten rechts: drehen und vergrößern.
+                for (at in listOf(b.topLeft, b.bottomRight)) {
+                    drawCircle(Color.White, r, at)
+                    drawCircle(pink, r, at, style = Stroke(1.5.dp.toPx()))
+                }
+                drawLine(pink, b.topLeft + Offset(-arm, -arm), b.topLeft + Offset(arm, arm), line, StrokeCap.Round)
+                drawLine(pink, b.topLeft + Offset(-arm, arm), b.topLeft + Offset(arm, -arm), line, StrokeCap.Round)
+                val e = b.bottomRight
+                drawLine(pink, e + Offset(-arm, -arm), e + Offset(arm, arm), line, StrokeCap.Round)
+                for (k in listOf(-1f, 1f)) {
+                    drawLine(pink, e + Offset(k * arm, k * arm), e + Offset(0f, k * arm), line, StrokeCap.Round)
+                    drawLine(pink, e + Offset(k * arm, k * arm), e + Offset(k * arm, 0f), line, StrokeCap.Round)
+                }
+            }
+            if (!comparing && filterItem?.effects?.isNotEmpty() == true && effect.kind.centered) {
+                val at = view.toScreen(Offset(effect.center.x * view.imageW, effect.center.y * view.imageH))
+                drawCircle(Color(0x66000000), 11.dp.toPx(), at, style = Stroke(4.dp.toPx()))
+                drawCircle(Color.White, 11.dp.toPx(), at, style = Stroke(2.dp.toPx()))
+                drawCircle(Color.White, 2.5.dp.toPx(), at)
             }
             if (preview.size > 0) {
                         val col = when {
@@ -745,6 +877,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                     }
                 }
 
+            if (comparing) Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint("Vorher") }
             if (lastAction.startsWith("Fehler")) { // sonst nur Fehler anzeigen, keine Erfolgsmeldungen
                 Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) { Hint(lastAction) }
             }
@@ -767,6 +900,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         // Untere Leiste: Bedienfeld des Werkzeugs oder Werkzeugreihe, darunter die Reiter.
         Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
             val fi = filterItem
+            val text = d.active?.takeIf { it.text != null }
             when {
                 tool == Tool.Paint -> PaintPanel(brush, d, maxSize = (max(d.width, d.height) / 4f).coerceIn(50f, 1000f), run = run) { tool = Tool.View }
                 tool == Tool.Crop -> ToolBar("Ecken ziehen · innen verschieben") {
@@ -781,23 +915,23 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         run("image.crop", """{"x":$x,"y":$y,"width":$w,"height":$h}""")
                     }) { Text("Freistellen") }
                 }
-                tab == Tab.Filter && fi != null -> FilterPanel(fi, d, run, onAdjust = { item, layer, key, value ->
-                    if (layer != null) run("layer.setAdjustment", """{"layer":$layer,"$key":$value}""")
-                    else runThen("layer.newAdjustmentLayer.${item.kind}", """{"name":"${item.german}"}""") {
-                        doc?.active?.id?.let { run("layer.setAdjustment", """{"layer":$it,"$key":$value}""") }
-                    }
-                }) { filterItem = null }
+                fi != null && fi.effects.isNotEmpty() -> EffectPanel(fi.german, fi.effects, effect, d, live) { filterItem = null }
+                fi != null -> FilterPanel(fi, d, run, live) { closeFilter() }
+                tool == Tool.Text && text != null -> TextPanel(text, d, live, onLook = { look = it }, onEdit = { textEdit = text }, onDone = { deselect() })
                 else -> ToolRow {
                     when (tab) {
-                        Tab.Filter -> FILTER_ITEMS.forEach { f -> ToolItem(f.icon, f.german) { filterItem = f } }
+                        Tab.Filter -> FILTER_ITEMS.forEach { f -> ToolItem(f.icon, f.german) {
+                            if (f.effects.isNotEmpty()) effect.open(f.effects)
+                            filterItem = f
+                        } }
                         Tab.Text -> {
                             ToolItem(Icons.Outlined.TextFields, "Neuer Text") { textAt = Offset(d.width / 2f, d.height / 2f) }
-                            ToolHint("Aufs Bild tippen: neuer Text · Text tippen: ändern · ziehen: verschieben · 2 Finger: drehen/Größe")
+                            ToolHint("Text antippen: Farbe, Rand, Schatten, Leuchten · ziehen: verschieben · Griff oder 2 Finger: drehen/Größe")
                         }
                         Tab.Insert -> {
                             ToolItem(Icons.Outlined.AddPhotoAlternate, "Bild / Logo") { placePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
                             ToolItem(Icons.Outlined.Layers, "Ebenen") { showLayers = true }
-                            ToolHint("Eingefügtes ziehen: verschieben · 2 Finger: drehen/Größe")
+                            ToolHint("Eingefügtes ziehen: verschieben · Griff oder 2 Finger: drehen/Größe")
                         }
                         Tab.Image -> {
                             ToolItem(Icons.Outlined.Crop, "Zuschneiden") {
@@ -814,7 +948,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 }
             }
             // Reiter: nur Schrift, der gewählte mit kleinem Dreieck darüber.
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+            if (fi?.effects?.isNotEmpty() != true) Row(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 6.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                 Tab.entries.forEach { t ->
                     val on = t == tab
                     Column(
@@ -848,34 +982,25 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             else -> lastAction = it
         }
     }
-        val maxText = (max(d.width, d.height) / 2f).coerceAtLeast(64f)
-        fun runs(t: TextSpec): String {
-            val r = JSONObject().put("start", 0).put("end", t.text.length).put("size", (t.sizePx * 72f / d.resolution).toDouble()).put("color", t.color.hex())
-            t.font?.let { r.put("font", it) }
-            r.put("fauxBold", t.bold).put("fauxItalic", t.italic).put("underline", t.underline).put("strikethrough", t.strike)
-            return r.toString()
+    textAt?.let { at ->
+        TextInputDialog("Neuer Text", "", onDismiss = { textAt = null }) { t ->
+            textAt = null
+            // So groß, dass die längste Zeile ungefähr ins Bild passt.
+            val longest = t.lines().maxOf { it.length }.coerceAtLeast(1)
+            val px = min(d.height / 10f, d.width * 0.9f / (longest * 0.6f)).coerceAtLeast(8f)
+            val p = JSONObject().put("x", at.x.toDouble()).put("y", at.y.toDouble()).put("text", t).put("align", "center")
+                .put("size", (px * 72f / d.resolution).toDouble()).put("color", look.color.hex())
+                .put("fauxBold", look.bold).put("fauxItalic", look.italic).put("underline", look.underline).put("strikethrough", look.strike)
+            look.font?.let { p.put("font", it) }
+            run("type.create", p.toString())
         }
-        textAt?.let { at ->
-            TextDialog("Neuer Text", lastText.copy(text = "", sizePx = (d.height / 10f).coerceIn(12f, maxText)), maxText, onDismiss = { textAt = null }) { t ->
-                textAt = null
-                lastText = t
-                val p = JSONObject(runs(t)).apply { remove("start"); remove("end") }
-                    .put("x", at.x.toDouble()).put("y", at.y.toDouble()).put("text", t.text)
-                runThen("type.create", p.toString()) {
-                    val id = doc?.active?.id
-                    if (id != null && t.opacity < 0.995f) run("layer.setProps", """{"layer":$id,"opacity":${t.opacity}}""")
-                }
-            }
+    }
+    textEdit?.let { layer ->
+        TextInputDialog("Text ändern", layer.text?.optString("text") ?: "", onDismiss = { textEdit = null }) { t ->
+            textEdit = null
+            run("type.edit", JSONObject().put("layer", layer.id).put("text", t).toString())
         }
-        textEdit?.let { (id, old) ->
-            TextDialog("Text bearbeiten", old.copy(sizePx = old.sizePx.coerceIn(8f, maxText)), maxText, onDismiss = { textEdit = null }) { t ->
-                textEdit = null
-                lastText = t
-                runThen("type.edit", """{"layer":$id,"text":${JSONObject.quote(t.text)},"runs":[${runs(t)}]}""") {
-                    if (kotlin.math.abs(t.opacity - old.opacity) > 0.005f) run("layer.setProps", """{"layer":$id,"opacity":${t.opacity}}""")
-                }
-            }
-        }
+    }
 }
 
 /** Waagerechte Werkzeugreihe ohne Kästen. */
@@ -911,26 +1036,6 @@ private fun germanError(msg: String) = when {
     "not directly editable" in msg || "rasterize" in msg.lowercase() -> "Auf dieser Ebene kann nicht gemalt werden (Text-, Form- oder Korrekturebene)."
     "no layer mask" in msg.lowercase() -> "Die Ebene hat keine Maske."
     else -> msg
-}
-
-/** Erster Zahlenwert unter [key] in `type.info` (z. B. `size_pt` des ersten Abschnitts). */
-private fun findNumber(o: Any?, key: String): Float? = when (o) {
-    is JSONObject -> if (o.opt(key) is Number) o.getDouble(key).toFloat() else o.keys().asSequence().firstNotNullOfOrNull { findNumber(o.opt(it), key) }
-    is JSONArray -> (0 until o.length()).firstNotNullOfOrNull { findNumber(o.opt(it), key) }
-    else -> null
-}
-
-/** Erster nicht leerer Text unter [key] in `type.info` (z. B. `font_family`). */
-private fun findBool(o: Any?, key: String): Boolean = when (o) {
-    is JSONObject -> (o.opt(key) as? Boolean) ?: o.keys().asSequence().any { findBool(o.opt(it), key) }
-    is JSONArray -> (0 until o.length()).any { findBool(o.opt(it), key) }
-    else -> false
-}
-
-private fun findString(o: Any?, key: String): String? = when (o) {
-    is JSONObject -> (o.opt(key) as? String)?.ifBlank { null } ?: o.keys().asSequence().firstNotNullOfOrNull { findString(o.opt(it), key) }
-    is JSONArray -> (0 until o.length()).firstNotNullOfOrNull { findString(o.opt(it), key) }
-    else -> null
 }
 
 @Composable
