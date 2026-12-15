@@ -21,7 +21,9 @@ Die SHA-256-Prüfsumme jeder APK steht in den Release-Notizen.
 - Öffnen: JPG, PNG, WebP, PSD (mit Ebenen), auch über „Öffnen mit“/„Teilen an“
 - Ebenen: anlegen, löschen, anordnen, Sichtbarkeit, Deckkraft, Füllmethode
 - Bild: Freistellen, 90°/180° drehen, gerade richten, spiegeln, verkleinern
-- Filter: Helligkeit/Kontrast, Farbe, Wärme, Belichtung, Schwarzweiß (als Korrekturebenen), Weichzeichnen, Körnung
+- Filter: 14 fertige Looks mit Vorschau am eigenen Foto, Stärke per Lineal, Favoriten
+- Effekte: Helligkeit, Kontrast, Farbe, Wärme, Belichtung, Schwarzweiß, 9 Blur-Arten, Glow, Vignette, Körnung – alles nachträglich änderbar
+- Vorlagen: eigene Filter, Texte und Logos speichern und mit einem Tipp anwenden
 - Einfügen: Bild oder Logo (auch PNG mit Transparenz) als Ebene, mit dem Finger verschieben, drehen, vergrößern
 - Pinsel und Radierer mit S-Pen-Druck, Ebenenmasken
 - Textebenen mit eigenen Schriften (TTF/OTF laden) (auch als ZIP), Deckkraft, Fett/Kursiv/Unterstrichen/Durchgestrichen; Text mit dem Finger verschieben, mit zwei Fingern drehen und vergrößern
