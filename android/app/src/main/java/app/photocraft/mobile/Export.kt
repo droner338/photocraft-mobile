@@ -69,8 +69,8 @@ enum class ExportFormat(val ext: String, val mime: String, val label: String) {
 
 /** Was der Download-Knopf speichert; `mode` versteht [NativeEngine.export]. Durchsichtige Bilder werden immer ein PNG in voller Größe. */
 enum class QuickSave(val mode: String, val quality: Int, val label: String, val hint: String) {
-    Compact("compact", 12, "Kompakt", "Kleine Datei, bis 9 Megapixel, höchste JPG-Qualität"),
-    Full("photo", 11, "Volle Auflösung", "So groß wie das Original, größere Datei");
+    Compact("compact", 12, "Kompakt", "Bis 9 Megapixel, JPG-Qualität 100 %"),
+    Full("photo", 11, "Volle Auflösung", "So groß wie das Original, JPG-Qualität 92 %");
 
     companion object {
         private fun prefs(context: Context) = context.getSharedPreferences("einstellungen", Context.MODE_PRIVATE)
