@@ -40,7 +40,7 @@ fn main() {
         let f = stage.open(&mut s, "t.jpg", &std::fs::read(&a[1]).unwrap()).unwrap();
         let (w, h) = (f64::from(f.full.0), f64::from(f.full.1));
         let dpi = serde_json::from_str::<Value>(&engine::state_json(&s, 0)).unwrap()["resolution"].as_f64().unwrap();
-        stage.command(&mut s, "type.create", &json!({"x":w*0.5,"y":h*0.4,"text":"Sommer 26","align":"center","size":w*0.12*72.0/dpi,"color":"#ffcc33"}).to_string()).unwrap();
+        stage.command(&mut s, "type.create", &json!({"x":w*0.5,"y":h*0.4,"text":"Sommer 26","align":"center","size":h*0.1*72.0/dpi,"color":"#ffcc33"}).to_string()).unwrap();
         let id = text(&s)["id"].as_u64().unwrap();
         let fx = json!([
             {"id":"layer.layerStyle.dropShadow","params":{"layer":id,"color":"#000000","angle":120,"distance":w*0.01,"useGlobalLight":false,"size":w*0.01,"opacity":80},"px":["size","distance"]},

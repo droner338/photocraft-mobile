@@ -55,6 +55,7 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
@@ -696,7 +697,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                 else Icon(Icons.Outlined.FileDownload, "Als PNG speichern")
             }
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
+        Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                 // Canvas: Rust zeichnet über Vulkan direkt in diese Fläche.
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -1090,13 +1091,13 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
                         Tab.Text -> {
                             ToolItem(Icons.Outlined.TextFields, "Neuer Text") { textAt = Offset(d.width / 2f, d.height / 2f) }
                             ToolItem(Icons.Outlined.Bookmarks, "Vorlage") { presets = PresetType.Text }
-                            ToolHint("Text antippen: Farbe, Rand, Schatten, Leuchten · ziehen: verschieben · Griff oder 2 Finger: drehen/Größe")
+                            ToolHint("Text antippen: Farbe, Rand, Schatten, Leuchten · ziehen: verschieben · Pfeil oder 2 Finger: drehen/Größe · seitliche Punkte: Breite")
                         }
                         Tab.Insert -> {
                             ToolItem(Icons.Outlined.AddPhotoAlternate, "Bild / Logo") { placePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
                             ToolItem(Icons.Outlined.Bookmarks, "Vorlage") { presets = PresetType.Logo }
                             ToolItem(Icons.Outlined.Layers, "Ebenen") { showLayers = true }
-                            ToolHint("Eingefügtes ziehen: verschieben · Griff oder 2 Finger: drehen/Größe")
+                            ToolHint("Eingefügtes ziehen: verschieben · Pfeil oder 2 Finger: drehen/Größe · seitliche Punkte: Breite")
                         }
                         Tab.Image -> {
                             ToolItem(Icons.Outlined.Crop, "Zuschneiden") {

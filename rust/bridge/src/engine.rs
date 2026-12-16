@@ -149,7 +149,16 @@ pub fn open(session: &mut Session, name: &str, bytes: &[u8]) -> Result<(), Strin
     *session = Session::new();
     session.edit_prefs(|p| *p = prefs);
 
-    photocraft_engine::file_cmds::open_bytes_as(session, name, bytes, None, None).map(|_| ()).map_err(|e| e.to_string())
+    photocraft_engine::file_cmds::open_bytes_as(session, name, bytes, None, None).map_err(|e| e.to_string())?;
+    // Schrift darf höchstens 1296 pt groß sein. Bei den üblichen 72 dpi wäre das in sehr großen Fotos zu klein, dort
+    // gilt deshalb eine feinere Auflösung. Dokumente mit Ebenen bleiben, wie sie sind: Ihre Texte würden sich ändern.
+    if let Some(st) = session.active_mut() {
+        let dpi = st.doc.size.width.max(st.doc.size.height) as f32 / 18.0;
+        if st.doc.layers.len() == 1 && matches!(st.doc.layers[0].content, photocraft_doc::LayerContent::Raster(_)) && st.doc.resolution_dpi < dpi {
+            std::sync::Arc::make_mut(st.doc_mut()).resolution_dpi = dpi.ceil();
+        }
+    }
+    Ok(())
 }
 
 /// Rendert das ganze Dokument bandweise in vormultipliziertes RGBA8.
