@@ -3306,7 +3306,9 @@ name = "photocraft-android-bridge"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "craft-image-codecs",
  "craft-psd",
+ "flate2",
  "image",
  "jni",
  "ndk",

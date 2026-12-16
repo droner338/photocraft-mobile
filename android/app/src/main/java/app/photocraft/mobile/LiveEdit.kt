@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -61,10 +62,10 @@ class LiveEdit(private val scope: CoroutineScope, private val onState: (DocInfo)
     }
 
     /** Änderung übernehmen (ein Rückgängig-Schritt). */
-    fun commit(steps: () -> JSONArray, then: () -> Unit = {}) {
+    fun commit(steps: () -> JSONArray, then: () -> Unit = {}): Job {
         next = null
         commits++
-        scope.launch {
+        return scope.launch {
             try {
                 lock.withLock {
                     val json = steps().toString()

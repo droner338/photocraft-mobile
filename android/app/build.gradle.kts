@@ -52,7 +52,6 @@ android {
 
 dependencies {
     val bom = platform("androidx.compose:compose-bom:2026.12.00")
-    implementation("androidx.exifinterface:exifinterface:1.4.1")
     implementation(bom)
     implementation("androidx.activity:activity-compose:1.12.0")
     implementation("androidx.compose.material3:material3")

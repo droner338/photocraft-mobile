@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,6 +58,8 @@ data class LayerItem(
     val fx: JSONObject? = null,
     /** Lage im Bild (nur Text und eingefügte Bilder). */
     val bounds: Rect? = null,
+    /** Dieselbe Lage, aber mit der Ebene gedreht. */
+    val box: LayerBox? = null,
     /** Drehung in Grad (nur Text und eingefügte Bilder). */
     val angle: Float = 0f,
     /** Diese Ebene gehört zur Filter-Vorlage [PresetMark.id]. */
@@ -122,6 +125,10 @@ data class DocInfo(
                     bounds = l.optJSONArray("bounds")?.let { b ->
                         fun at(i: Int) = b.getDouble(i).toFloat()
                         Rect(at(0), at(1), at(2), at(3))
+                    },
+                    box = l.optJSONArray("box")?.let { b ->
+                        fun at(i: Int) = b.getDouble(i).toFloat()
+                        LayerBox(Offset(at(0), at(1)), at(2).coerceAtLeast(1f), at(3).coerceAtLeast(1f), l.optDouble("angle", 0.0).toFloat())
                     },
                 )
             }

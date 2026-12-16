@@ -199,6 +199,7 @@ pub fn state_json(session: &Session, last_render_ms: u128) -> String {
                 "text": text_json(&l.content, doc.resolution_dpi),
                 "fx": fx_json(l),
                 "bounds": bounds_json(l),
+                "box": box_json(l),
                 "angle": angle(&l.content),
             })
         })
@@ -306,6 +307,38 @@ fn export_embedded(session: &Session, p: &serde_json::Value) -> Result<String, S
     };
     std::fs::write(path, bytes).map_err(|e| e.to_string())?;
     Ok(serde_json::json!({"name": file_name}).to_string())
+}
+
+/// Wie [`bounds_json`], aber mit der Ebene gedreht: `[Mitte x, Mitte y, Breite, Höhe]`, Drehung wie [`angle`].
+fn box_json(l: &photocraft_doc::Layer) -> serde_json::Value {
+    let Ok([x0, y0, x1, y1]) = serde_json::from_value::<[i32; 4]>(bounds_json(l)) else { return serde_json::Value::Null };
+    let turn = angle(&l.content);
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    match l.surface().filter(|_| turn.abs() > 0.05) {
+        // Äußerste Bildpunkte einzelner Zeilen, entlang der gedrehten Achsen gemessen.
+        Some(s) => {
+            let (fmt, step) = (s.format(), ((y1 - y0) / 300).max(1) as usize);
+            let (bytes, size) = (fmt.sample.bytes(), fmt.channels() * fmt.sample.bytes());
+            for y in (y0..y1).step_by(step).chain([y1 - 1]) {
+                let row = s.to_interleaved(photocraft_doc::Rect::new(x0, y, x1, y + 1));
+                let solid = |p: &[u8]| !fmt.alpha || p[size - bytes..].iter().any(|b| *b != 0);
+                let (first, last) = (row.chunks_exact(size).position(solid), row.chunks_exact(size).rposition(solid));
+                for x in [first.map(|x| x as f64), last.map(|x| x as f64 + 1.0)].into_iter().flatten() {
+                    let (x, y) = (f64::from(x0) + x, f64::from(y) + 0.5);
+                    for (i, v) in [x * cos + y * sin, y * cos - x * sin].into_iter().enumerate() {
+                        (lo[i], hi[i]) = (lo[i].min(v), hi[i].max(v));
+                    }
+                }
+            }
+        }
+        None => return serde_json::json!([f64::from(x0 + x1) / 2.0, f64::from(y0 + y1) / 2.0, x1 - x0, y1 - y0]),
+    }
+    if lo[0] > hi[0] {
+        return serde_json::Value::Null;
+    }
+    let (u, v) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
+    serde_json::json!([u * cos - v * sin, u * sin + v * cos, hi[0] - lo[0], hi[1] - lo[1]])
 }
 
 /// Lage einer Text- oder eingefügten Ebene im Bild: `[x0, y0, x1, y1]`.

@@ -57,6 +57,12 @@ pub enum DetailResult {
     Ready(Detail),
 }
 
+/// Eine zum Ziehen angehobene Ebene: `under` ist das Bild ohne sie (nur dort, wo sie liegt), `sprite` sie allein.
+pub struct Lift {
+    pub under: Option<Detail>,
+    pub sprite: Detail,
+}
+
 /// Kleine Kopie eines Dokumentstands mit denselben Ebenen-Nummern.
 struct Proxy {
     source: Arc<Document>,
@@ -97,6 +103,10 @@ fn current(main: &Session) -> Result<(Arc<Document>, Option<LayerId>), String> {
 
 fn is_unbaked(l: &Layer) -> bool {
     l.name.starts_with(live::FX_LAYER) && l.name.ends_with(' ')
+}
+
+fn is_adjustment(l: &Layer) -> bool {
+    matches!(l.content, photocraft_doc::LayerContent::Adjustment(_))
 }
 
 /// Wendet Bildfilter auf eine einzelne Ebene an, unabhängig von allem, was sonst im Dokument liegt.
@@ -340,6 +350,13 @@ impl Stage {
         engine::query(&mut fresh(full), id, &p.to_string())
     }
 
+    /// Fertige Bilddatei (`png` oder `jpg`) mit neuem Aufnahmedatum.
+    pub fn export(&mut self, main: &Session, ext: &str, quality: Option<f64>, date: &str, zone: &str) -> Result<Vec<u8>, String> {
+        let doc = current(main)?.0;
+        let full = if self.has_unbaked(&doc) { Arc::new(self.finished(&doc)?) } else { doc };
+        crate::export::encode(&full, ext, quality, date, zone)
+    }
+
     fn unbaked(&self, doc: &Document) -> Vec<LayerId> {
         doc.walk().into_iter().filter(|(_, _, l)| is_unbaked(l) && self.pending.contains_key(&l.id.0)).map(|(_, _, l)| l.id).collect()
     }
@@ -398,6 +415,87 @@ impl Stage {
         Ok(())
     }
 
+    /// Hebt eine Ebene an, damit der Renderer sie beim Ziehen allein bewegen kann; `zoom` wie bei [`Self::detail`].
+    /// `None`: Sie lässt sich nicht getrennt zeigen (Füllmethode, Maske …).
+    pub fn lift(&mut self, main: &Session, id: LayerId, zoom: f64) -> Result<Option<Lift>, String> {
+        let doc = current(main)?.0;
+        let Some(at) = doc.layers.iter().position(|l| l.id == id) else { return Ok(None) };
+        let layer = &doc.layers[at];
+        let Ok([x0, y0, x1, y1]) = serde_json::from_value::<[f32; 4]>(engine::bounds_json(layer)) else { return Ok(None) };
+        let above = &doc.layers[at + 1..];
+        if layer.blend != photocraft_color::BlendMode::Normal
+            || layer.clipped
+            || layer.mask.is_some()
+            || above.first().is_some_and(|l| l.clipped)
+        {
+            return Ok(None);
+        }
+        // Reingezoomt aus dem scharfen Bild, sonst reicht bei großen Bildern die Anzeige-Kopie.
+        let sharp = self.last.is_some() && self.unbaked(&doc).iter().all(|id| self.is_baked(*id));
+        let (source, scale) = if !is_big(&doc) {
+            (doc.clone(), 1.0)
+        } else if sharp {
+            (Arc::new(self.finished(&doc)?), 1.0)
+        } else {
+            let p = self.proxy(main)?;
+            (p.small.clone(), p.scale)
+        };
+        let n = (scale / zoom).floor().max(1.0) as u32;
+        let m = photocraft_compose::effects::margin(source.layer(id).ok_or("Ebene fehlt")?) + 2;
+        let k = scale as f32;
+        let area = Rect::new((x0 * k).floor() as i32 - m, (y0 * k).floor() as i32 - m, (x1 * k).ceil() as i32 + m, (y1 * k).ceil() as i32 + m);
+        let full = |r: Rect| {
+            let up = |v: i32| (f64::from(v) / scale).round() as i32;
+            Rect::new(up(r.x0), up(r.y0), up(r.x1), up(r.y1))
+        };
+        let mut alone = Document::clone(&source);
+        let mut without = Document::clone(&source);
+        // Farbkorrekturen darüber färben auch die Ebene.
+        alone.layers.iter_mut().enumerate().for_each(|(i, l)| l.visible &= i == at || (i > at && is_adjustment(l)));
+        without.layers.iter_mut().filter(|l| l.id == id).for_each(|l| l.visible = false);
+        let on = area.intersect(&source.bounds());
+        let under = if on.width() < n || on.height() < n {
+            None
+        } else {
+            let (r, image) = render_small(&without, on, n)?;
+            Some(Detail { rect: full(r), image })
+        };
+        let (r, image) = render_small(&alone, area, n)?;
+        Ok(Some(Lift { under, sprite: Detail { rect: full(r), image } }))
+    }
+
+    /// Rechnet offene Effekte schon im Hintergrund, damit das Speichern nicht darauf warten muss.
+    pub fn warm(&mut self, main: &Session) -> Result<(), String> {
+        let doc = current(main)?.0;
+        self.collect(false);
+        self.bake_next(&doc).map(|_| ())
+    }
+
+    /// Stößt den nächsten offenen Effekt an. `Some(false)`: er lässt sich im Hintergrund nicht rechnen.
+    fn bake_next(&mut self, doc: &Arc<Document>) -> Result<Option<bool>, String> {
+        let Some(id) = self.unbaked(doc).into_iter().find(|id| !self.is_baked(*id)) else { return Ok(None) };
+        if self.failed == Some(id.0) {
+            return Ok(Some(false));
+        }
+        // Eine andere Effektebene ist inzwischen egal.
+        if let Some(b) = self.baking.take_if(|b| b.layer != id.0) {
+            b.cancel.store(true, Ordering::Relaxed);
+        }
+        if self.baking.is_none() {
+            self.baked = None;
+            let (tx, rx) = sync_channel(1);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (d, steps, stop) = (doc.clone(), self.pending[&id.0].clone(), cancel.clone());
+            std::thread::Builder::new()
+                .name("pc-bake".into())
+                .stack_size(64 << 20)
+                .spawn(move || { let _ = tx.send(bake(&d, id, &steps, None, Some(&stop))); })
+                .map_err(|e| e.to_string())?;
+            self.baking = Some(Baking { layer: id.0, result: rx, cancel });
+        }
+        Ok(Some(true))
+    }
+
     /// Der Ausschnitt `(x0, y0, x1, y1)` in voller Schärfe; `zoom` = Bildschirmpunkte je Bildpunkt.
     pub fn detail(&mut self, main: &Session, at: (i32, i32, i32, i32), zoom: f64) -> Result<DetailResult, String> {
         let doc = current(main)?.0;
@@ -407,30 +505,10 @@ impl Stage {
             return Ok(DetailResult::NotNeeded);
         }
         self.collect(false);
-        for id in self.unbaked(&doc) {
-            if self.is_baked(id) {
-                continue;
-            }
-            if self.failed == Some(id.0) {
-                return Ok(DetailResult::NotNeeded);
-            }
-            // Eine andere Effektebene ist inzwischen egal.
-            if let Some(b) = self.baking.take_if(|b| b.layer != id.0) {
-                b.cancel.store(true, Ordering::Relaxed);
-            }
-            if self.baking.is_none() {
-                self.baked = None;
-                let (tx, rx) = sync_channel(1);
-                let cancel = Arc::new(AtomicBool::new(false));
-                let (d, steps, stop) = (doc.clone(), self.pending[&id.0].clone(), cancel.clone());
-                std::thread::Builder::new()
-                    .name("pc-bake".into())
-                    .stack_size(64 << 20)
-                    .spawn(move || { let _ = tx.send(bake(&d, id, &steps, None, Some(&stop))); })
-                    .map_err(|e| e.to_string())?;
-                self.baking = Some(Baking { layer: id.0, result: rx, cancel });
-            }
-            return Ok(DetailResult::Working);
+        match self.bake_next(&doc)? {
+            Some(true) => return Ok(DetailResult::Working),
+            Some(false) => return Ok(DetailResult::NotNeeded),
+            None => {}
         }
         self.last = Some((rect, zoom));
         Ok(DetailResult::Ready(self.sharp(&doc, rect, zoom)?))

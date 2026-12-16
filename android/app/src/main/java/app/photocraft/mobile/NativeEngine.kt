@@ -44,6 +44,24 @@ object NativeEngine {
      */
     external fun detail(x0: Int, y0: Int, x1: Int, y1: Int, zoom: Float): Int
 
+    /**
+     * Hebt eine Ebene an, damit [moveLift] sie ohne Neurechnen bewegen kann. [zoom] = Bildschirmpunkte je Bildpunkt.
+     * false: geht bei dieser Ebene nicht. Blockiert.
+     */
+    external fun lift(layer: Long, zoom: Float): Boolean
+
+    /** Zeigt die angehobene Ebene in neuer Lage (Abbildung wie `matrix` bei `edit.transform`); gilt bis zum nächsten Bild. */
+    external fun moveLift(a: Float, b: Float, c: Float, d: Float, e: Float, f: Float)
+
+    /** Legt die angehobene Ebene wieder ab. */
+    external fun dropLift()
+
+    /** Rechnet noch offene Effekte im Hintergrund fertig, damit das Speichern nicht darauf warten muss. */
+    external fun warm()
+
+    /** Schreibt das fertige Bild ([ext] png oder jpg) mit neuem Aufnahmedatum in die offene Datei [fd]. Blockiert. */
+    external fun export(fd: Int, ext: String, quality: Int, date: String, zone: String)
+
     external fun clearPreview()
 
     /** Führt die Schritte als einen Rückgängig-Schritt aus; Ergebnis wie [command]. Blockiert. */

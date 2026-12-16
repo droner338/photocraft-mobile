@@ -180,6 +180,10 @@ pub(crate) fn run_steps(s: &mut Session, steps: Vec<Value>, scale: Option<f64>, 
             let own: Vec<&str> = step["px"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let rest: Vec<&str> = px_of(&id).iter().copied().filter(|n| !own.contains(n)).collect();
             scale_keys(&mut params, &rest, k);
+            // `matrix` ist [a, b, c, d, e, f]; nur die Verschiebung hängt von der Größe ab.
+            for v in params.get_mut("matrix").and_then(Value::as_array_mut).into_iter().flatten().skip(4) {
+                *v = Value::from(v.as_f64().unwrap_or(0.0) * k);
+            }
             if id == "paint.stroke" {
                 // Punkte sind [x, y, Druck].
                 for p in params["points"].as_array_mut().into_iter().flatten() {

@@ -4,26 +4,32 @@
 //! - `render`: GPU-Canvas über wgpu/Vulkan (nur Android)
 
 pub mod engine;
+pub mod export;
 pub mod live;
 pub mod looks;
+pub mod png;
 pub mod stage;
 pub mod turn;
 
-/// Schreibt Panics (auch aus dem Render-Thread) ins Android-Log, Tag „PhotoCraft“.
+/// Schreibt ins Android-Log, Tag „PhotoCraft“ (`prio` 4 = Info, 6 = Fehler).
 #[cfg(target_os = "android")]
-fn install_panic_log() {
+fn logcat(prio: i32, msg: &str) {
     #[link(name = "log")]
     unsafe extern "C" {
         fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
     }
+    if let Ok(c) = std::ffi::CString::new(msg.replace('\0', " ")) {
+        // SAFETY: beide Zeiger sind gültige, nullterminierte C-Strings für die Dauer des Aufrufs.
+        unsafe { __android_log_write(prio, c"PhotoCraft".as_ptr(), c.as_ptr()) };
+    }
+}
+
+/// Schreibt Panics (auch aus dem Render-Thread) ins Android-Log.
+#[cfg(target_os = "android")]
+fn install_panic_log() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current().name().unwrap_or("?").to_string();
-        let msg = format!("panic in {thread}: {info}");
-        if let Ok(c) = std::ffi::CString::new(msg.replace('\0', " ")) {
-            // SAFETY: beide Zeiger sind gültige, nullterminierte C-Strings für die Dauer des Aufrufs.
-            unsafe { __android_log_write(6, c"PhotoCraft".as_ptr(), c.as_ptr()) };
-        }
+        logcat(6, &format!("panic in {}: {info}", std::thread::current().name().unwrap_or("?")));
         prev(info);
     }));
 }
@@ -257,6 +263,60 @@ mod jni_api {
                 0
             }
         }
+    }
+
+    /// Hebt die Ebene an, damit [moveLift] sie ohne Neurechnen bewegen kann. `false`: geht bei dieser nicht.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_lift(mut env: JNIEnv, _c: JClass, layer: jni::sys::jlong, zoom: jfloat) -> jni::sys::jboolean {
+        match engine::run(move |s| STAGE.with_borrow_mut(|st| st.lift(s, photocraft_doc::LayerId(layer as u64), f64::from(zoom)))).and_then(|r| r) {
+            Ok(None) => 0,
+            Ok(Some(l)) => {
+                render::send(Cmd::Lift(l));
+                1
+            }
+            Err(e) => {
+                throw(&mut env, &e);
+                0
+            }
+        }
+    }
+
+    /// Schreibt das fertige Bild (`png`, `jpg`) in die offene Datei `fd`. Blockiert.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_export(mut env: JNIEnv, _c: JClass, fd: jint, ext: JString, quality: jint, date: JString, zone: JString) {
+        use std::io::Write;
+        use std::os::fd::BorrowedFd;
+        let (ext, date, zone) = (string(&mut env, &ext), string(&mut env, &date), string(&mut env, &zone));
+        let start = Instant::now();
+        let result = engine::run(move |s| STAGE.with_borrow_mut(|st| st.export(s, &ext, Some(f64::from(quality)), &date, &zone))).and_then(|r| r).and_then(|bytes| {
+            let ready = start.elapsed().as_millis();
+            // SAFETY: Kotlin hält die Datei offen, bis dieser Aufruf zurückkehrt.
+            let file = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| e.to_string())?;
+            std::fs::File::from(file).write_all(&bytes).map_err(|e| e.to_string())?;
+            crate::logcat(4, &format!("Speichern: {ready} ms gerechnet, {} ms gesamt, {} MB", start.elapsed().as_millis(), bytes.len() >> 20));
+            Ok(())
+        });
+        if let Err(e) = result {
+            throw(&mut env, &e);
+        }
+    }
+
+    /// Zeigt die angehobene Ebene in neuer Lage (Abbildung wie `matrix` bei `edit.transform`); gilt bis zum nächsten Bild.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_moveLift(_env: JNIEnv, _c: JClass, a: jfloat, b: jfloat, c: jfloat, d: jfloat, e: jfloat, f: jfloat) {
+        render::send(Cmd::LiftMove(Some([a, b, c, d, e, f])));
+    }
+
+    /// Legt die angehobene Ebene wieder ab: zu sehen ist das Bild, wie es ist.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_dropLift(_env: JNIEnv, _c: JClass) {
+        render::send(Cmd::LiftMove(None));
+    }
+
+    /// Offene Effekte schon im Hintergrund rechnen. Kehrt sofort zurück.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_warm(_env: JNIEnv, _c: JClass) {
+        let _ = engine::run(move |s| STAGE.with_borrow_mut(|st| st.warm(s)));
     }
 
     /// Vorschau wegnehmen: das echte Bild ist wieder zu sehen.

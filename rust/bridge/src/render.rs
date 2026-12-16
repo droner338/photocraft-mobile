@@ -11,7 +11,7 @@ use bytemuck::{Pod, Zeroable};
 use ndk::native_window::NativeWindow;
 
 use crate::engine::Image;
-use crate::stage::{Detail, Frame};
+use crate::stage::{Detail, Frame, Lift};
 
 /// Befehle an den Render-Thread.
 pub enum Cmd {
@@ -26,6 +26,10 @@ pub enum Cmd {
     Image(Frame),
     /// Scharfer Ausschnitt über dem Bild; gilt bis zum nächsten Bild oder Teil-Update.
     Detail(Option<Detail>),
+    /// Angehobene Ebene; zu sehen ab dem ersten [`Cmd::LiftMove`] und bis zum nächsten Bild oder Teil-Update.
+    Lift(Lift),
+    /// Abbildung `[a, b, c, d, e, f]` auf die neue Lage: x' = a·x + c·y + e, y' = b·x + d·y + f. `None`: wieder weg.
+    LiftMove(Option<[f32; 6]>),
     /// Ersetzt einen Bereich des aktuellen Bildes.
     Patch(crate::engine::Patch),
     /// Vorschau (beliebige Auflösung), über die ganze Bildfläche gezogen; `None` = wegnehmen.
@@ -81,12 +85,20 @@ struct Tile {
     levels: Vec<Vec<u8>>,
 }
 
+struct Lifted {
+    under: Option<Tile>,
+    sprite: Tile,
+    rect: photocraft_doc::Rect,
+}
+
 struct Gpu {
     adapter: wgpu::Adapter,
     format: wgpu::TextureFormat,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    /// Für angehobene Ebenen: durchsichtig über das Bild.
+    sprite_pipeline: wgpu::RenderPipeline,
     view_layout_group: wgpu::BindGroup,
     view_buffer: wgpu::Buffer,
     tile_layout: wgpu::BindGroupLayout,
@@ -112,6 +124,8 @@ struct Renderer {
     tiles: Vec<Tile>,
     pending_image: Option<Image>,
     detail: Option<Tile>,
+    lift: Option<Lifted>,
+    lift_move: Option<[f32; 6]>,
     /// Größe des aktuellen Bildes in Bildpunkten.
     image_size: (u32, u32),
     preview: Option<Tile>,
@@ -143,6 +157,10 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     let checker = select(0.78, 0.96, ((cell.x + cell.y) & 1) == 0);
     return vec4<f32>(c.rgb + vec3<f32>(checker) * (1.0 - c.a), 1.0);
 }
+
+@fragment fn sprite(i: VOut) -> @location(0) vec4<f32> {
+    return textureSample(tex, samp, i.uv);
+}
 "#;
 
 impl Renderer {
@@ -156,6 +174,8 @@ impl Renderer {
             tiles: Vec::new(),
             pending_image: None,
             detail: None,
+            lift: None,
+            lift_move: None,
             image_size: (1, 1),
             preview: None,
             pending_original: None,
@@ -231,14 +251,30 @@ impl Renderer {
             Cmd::Image(img) => {
                 self.image_size = img.full;
                 self.preview = None;
+                self.lift = None;
+                self.lift_move = None;
                 self.pending_image = Some(img.image);
                 self.upload();
                 self.set_detail(img.detail);
             }
             Cmd::Detail(d) => self.set_detail(d),
+            Cmd::Lift(l) => {
+                self.lift = self.gpu.as_ref().filter(|g| l.sprite.image.width.max(l.sprite.image.height) <= g.max_tile).map(|gpu| Lifted {
+                    under: l.under.map(|d| gpu.overlay(&d)),
+                    sprite: gpu.overlay(&l.sprite),
+                    rect: l.sprite.rect,
+                });
+                self.place_lift();
+            }
+            Cmd::LiftMove(m) => {
+                self.lift_move = m;
+                self.place_lift();
+            }
             Cmd::Patch(p) => {
                 self.preview = None;
                 self.detail = None;
+                self.lift = None;
+                self.lift_move = None;
                 if let Some(gpu) = &self.gpu {
                     for tile in &mut self.tiles {
                         gpu.patch_tile(tile, &p);
@@ -250,13 +286,20 @@ impl Renderer {
 
     fn set_detail(&mut self, d: Option<Detail>) {
         self.detail = match (&self.gpu, d) {
-            (Some(gpu), Some(Detail { rect: r, image })) if image.width.max(image.height) <= gpu.max_tile => {
-                let tile = gpu.make_tile(&image, 0, 0, image.width, image.height, image.width < r.width());
-                gpu.place(&tile, r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32);
-                Some(tile)
-            }
+            (Some(gpu), Some(d)) if d.image.width.max(d.image.height) <= gpu.max_tile => Some(gpu.overlay(&d)),
             _ => None,
         };
+    }
+
+    /// Setzt die angehobene Ebene an die Stelle, an die der Finger sie gezogen hat.
+    fn place_lift(&mut self) {
+        let (Some(gpu), Some(l), Some([a, b, c, d, e, f])) = (&self.gpu, &self.lift, self.lift_move) else { return };
+        let r = l.rect;
+        let at = |x: i32, y: i32| {
+            let (x, y) = (x as f32, y as f32);
+            [a * x + c * y + e, b * x + d * y + f]
+        };
+        gpu.place_quad(&l.sprite, [at(r.x0, r.y0), at(r.x1, r.y0), at(r.x0, r.y1), at(r.x1, r.y1)]);
     }
 
     fn attach(&mut self, window: NativeWindow) -> Result<(), String> {
@@ -361,7 +404,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&view_layout), Some(&tile_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make_pipeline = |entry: &str, blend: Option<wgpu::BlendState>| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("canvas"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -379,13 +422,15 @@ impl Renderer {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
         });
+        let pipeline = make_pipeline("fs", None);
+        let sprite_pipeline = make_pipeline("sprite", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         let view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("view"),
             size: std::mem::size_of::<ViewUniform>() as u64,
@@ -413,7 +458,7 @@ impl Renderer {
             ..Default::default()
         });
         let max_tile = limits.max_texture_dimension_2d.min(8192);
-        Ok(Gpu { adapter, format, device, queue, pipeline, view_layout_group, view_buffer, tile_layout, sampler, soft_sampler, max_tile })
+        Ok(Gpu { adapter, format, device, queue, pipeline, sprite_pipeline, view_layout_group, view_buffer, tile_layout, sampler, soft_sampler, max_tile })
     }
 
     fn configure(&mut self) {
@@ -492,6 +537,14 @@ impl Renderer {
                 pass.set_vertex_buffer(0, tile.vertices.slice(..));
                 pass.draw(0..6, 0..1);
             }
+            if let (Some(l), Some(_), false) = (&self.lift, self.lift_move, self.comparing && self.original.is_some()) {
+                for (tile, pipeline) in l.under.iter().map(|t| (t, &gpu.pipeline)).chain([(&l.sprite, &gpu.sprite_pipeline)]) {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(1, &tile.bind_group, &[]);
+                    pass.set_vertex_buffer(0, tile.vertices.slice(..));
+                    pass.draw(0..6, 0..1);
+                }
+            }
         }
         gpu.queue.submit([enc.finish()]);
         gpu.queue.present(frame);
@@ -558,13 +611,26 @@ impl Gpu {
     /// Legt fest, welches Rechteck im Bild die Kachel füllt.
     fn place(&self, tile: &Tile, x0: f32, y0: f32, w: f32, h: f32) {
         let (x1, y1) = (x0 + w, y0 + h);
+        self.place_quad(tile, [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]);
+    }
+
+    /// Kachel für einen Ausschnitt, der über dem Bild liegt.
+    fn overlay(&self, d: &Detail) -> Tile {
+        let r = d.rect;
+        let tile = self.make_tile(&d.image, 0, 0, d.image.width, d.image.height, d.image.width < r.width());
+        self.place(&tile, r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32);
+        tile
+    }
+
+    /// Wie [`Self::place`], mit freien Ecken: oben links, oben rechts, unten links, unten rechts.
+    fn place_quad(&self, tile: &Tile, [tl, tr, bl, br]: [[f32; 2]; 4]) {
         let quad = [
-            Vertex { pos: [x0, y0], uv: [0.0, 0.0] },
-            Vertex { pos: [x1, y0], uv: [1.0, 0.0] },
-            Vertex { pos: [x0, y1], uv: [0.0, 1.0] },
-            Vertex { pos: [x0, y1], uv: [0.0, 1.0] },
-            Vertex { pos: [x1, y0], uv: [1.0, 0.0] },
-            Vertex { pos: [x1, y1], uv: [1.0, 1.0] },
+            Vertex { pos: tl, uv: [0.0, 0.0] },
+            Vertex { pos: tr, uv: [1.0, 0.0] },
+            Vertex { pos: bl, uv: [0.0, 1.0] },
+            Vertex { pos: bl, uv: [0.0, 1.0] },
+            Vertex { pos: tr, uv: [1.0, 0.0] },
+            Vertex { pos: br, uv: [1.0, 1.0] },
         ];
         self.queue.write_buffer(&tile.vertices, 0, bytemuck::cast_slice(&quad));
     }

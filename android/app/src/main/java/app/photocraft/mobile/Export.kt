@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -34,7 +35,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
-import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -55,30 +55,22 @@ enum class ExportFormat(val ext: String, val mime: String, val label: String) {
 private fun copyName(now: Date = Date()) = "PhotoCraft_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(now)
 
 /**
- * Setzt das Aufnahmedatum der Kopie auf jetzt. Die Engine übernimmt sonst das Datum des Ursprungsbilds,
- * und die Galerie sortiert die Kopie bei den alten Bildern ein.
+ * Schreibt das fertige Bild in die offene Datei. Es bekommt das heutige Datum: Mit dem des Ursprungsbilds
+ * würde die Galerie die Kopie bei den alten Bildern einsortieren.
  */
-private fun stampNow(file: File, now: Date = Date()) {
-    val date = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(now)
+private fun exportTo(out: ParcelFileDescriptor, format: ExportFormat, quality: Int, now: Date = Date()) {
     val zone = SimpleDateFormat("XXX", Locale.ROOT).format(now).let { if (it == "Z") "+00:00" else it }
-    val exif = ExifInterface(file)
-    for (tag in listOf(ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED)) exif.setAttribute(tag, date)
-    for (tag in listOf(ExifInterface.TAG_OFFSET_TIME, ExifInterface.TAG_OFFSET_TIME_ORIGINAL, ExifInterface.TAG_OFFSET_TIME_DIGITIZED)) exif.setAttribute(tag, zone)
-    for (tag in listOf(ExifInterface.TAG_SUBSEC_TIME, ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
-        ExifInterface.TAG_GPS_DATESTAMP, ExifInterface.TAG_GPS_TIMESTAMP)) exif.setAttribute(tag, null)
-    exif.saveAttributes()
+    NativeEngine.export(out.fd, format.ext, quality, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(now), zone)
 }
 
-/** Schreibt das Dokument über die Engine in den Cache und gibt die Datei zurück. Blockiert. */
+/** Schreibt das Dokument in den Cache und gibt die Datei zurück. Blockiert. */
 private fun exportToCache(context: Context, format: ExportFormat, quality: Int): File {
     val dir = File(context.cacheDir, "export").apply { mkdirs() }
     dir.listFiles()?.forEach { it.delete() } // nur unsere eigenen, alten Exporte
     val file = File(dir, "${copyName()}.${format.ext}")
-    val params = JSONObject().put("path", file.absolutePath)
-    if (format == ExportFormat.Jpg) params.put("quality", quality)
-    NativeEngine.query("file.saveACopy", params.toString())
+    if (format == ExportFormat.Psd) NativeEngine.query("file.saveACopy", JSONObject().put("path", file.absolutePath).toString())
+    else ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_WRITE_ONLY).use { exportTo(it, format, quality) }
     check(file.exists() && file.length() > 0) { "Export hat keine Datei geschrieben" }
-    if (format != ExportFormat.Psd) stampNow(file)
     return file
 }
 
@@ -93,10 +85,10 @@ private fun shareFile(context: Context, file: File, format: ExportFormat) {
     context.startActivity(Intent.createChooser(send, "Bild teilen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
-/** Legt das Bild als neue Datei unter „Bilder/PhotoCraft“ ab; vorhandene Bilder bleiben unberührt (ohne Speicherberechtigung, ab Android 10). */
-private fun saveToGallery(context: Context, file: File, format: ExportFormat) {
+/** Legt das Bild als neue Datei unter „Bilder/PhotoCraft“ ab; vorhandene Bilder bleiben unberührt (ohne Speicherberechtigung, ab Android 10). Blockiert. */
+private fun saveToGallery(context: Context, format: ExportFormat, quality: Int) {
     val values = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, file.name)
+        put(MediaStore.Images.Media.DISPLAY_NAME, "${copyName()}.${format.ext}")
         put(MediaStore.Images.Media.MIME_TYPE, format.mime)
         put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/PhotoCraft")
         put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -104,7 +96,7 @@ private fun saveToGallery(context: Context, file: File, format: ExportFormat) {
     val resolver = context.contentResolver
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("Galerie nicht erreichbar")
     try {
-        resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
+        (resolver.openFileDescriptor(uri, "w") ?: error("Galerie nicht erreichbar")).use { exportTo(it, format, quality) }
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
@@ -116,7 +108,7 @@ private fun saveToGallery(context: Context, file: File, format: ExportFormat) {
 
 /** Download-Knopf: aktuelles Bild ohne Rückfrage als PNG unter „Bilder/PhotoCraft“ speichern. Blockiert. */
 fun quickSavePng(context: Context) {
-    saveToGallery(context, exportToCache(context, ExportFormat.Png, 12), ExportFormat.Png)
+    saveToGallery(context, ExportFormat.Png, 12)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -128,12 +120,11 @@ fun ExportSheet(onDismiss: () -> Unit, onResult: (String) -> Unit) {
     var quality by remember { mutableFloatStateOf(12f) }
     var busy by remember { mutableStateOf(false) }
 
-    fun withExport(action: String, block: suspend (File) -> Unit) {
+    fun whileBusy(action: String, block: suspend () -> Unit) {
         busy = true
         scope.launch {
             try {
-                val file = withContext(Dispatchers.Default) { exportToCache(context, format, quality.roundToInt()) }
-                block(file)
+                block()
                 onResult(action)
                 onDismiss()
             } catch (t: Throwable) {
@@ -141,6 +132,10 @@ fun ExportSheet(onDismiss: () -> Unit, onResult: (String) -> Unit) {
             }
             busy = false
         }
+    }
+
+    fun withExport(action: String, block: suspend (File) -> Unit) = whileBusy(action) {
+        block(withContext(Dispatchers.Default) { exportToCache(context, format, quality.roundToInt()) })
     }
 
     val saveAs = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri: Uri? ->
@@ -169,7 +164,7 @@ fun ExportSheet(onDismiss: () -> Unit, onResult: (String) -> Unit) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { withExport("Geteilt") { shareFile(context, it, format) } }, enabled = !busy, modifier = Modifier.weight(1f)) { Text("Teilen") }
                 if (format != ExportFormat.Psd) {
-                    OutlinedButton(onClick = { withExport("In Galerie gespeichert") { f -> withContext(Dispatchers.IO) { saveToGallery(context, f, format) } } }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(onClick = { whileBusy("In Galerie gespeichert") { withContext(Dispatchers.Default) { saveToGallery(context, format, quality.roundToInt()) } } }, enabled = !busy, modifier = Modifier.weight(1f)) {
                         Text("In Galerie")
                     }
                 }
