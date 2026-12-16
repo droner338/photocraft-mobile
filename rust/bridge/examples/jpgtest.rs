@@ -18,6 +18,7 @@ fn main() {
     };
     run("png", 12.0, "wahr.png");
     for q in [8.0, 9.0, 10.0, 10.5, 10.99, 11.0, 11.5, 12.0] { run("photo", q, &format!("neu-{q}.jpg")); }
+    for q in [10.5, 11.0, 11.5, 11.9, 12.0] { run("compact", q, &format!("kompakt-{q}.jpg")); }
     for (q, sub) in [(10.0, true), (11.0, false)] {
         let mut o = photocraft_io::ExportOptions::default();
         o.encode.jpeg_quality = photocraft_engine::file_cmds::jpeg_quality(q);

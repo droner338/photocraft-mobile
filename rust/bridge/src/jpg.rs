@@ -9,36 +9,68 @@ use rayon::prelude::*;
 /// Zeilen je Streifen: ein Vielfaches der höchsten Blockhöhe (16), klein genug für die Zählung der Marken (16 Bit).
 const ROWS: usize = 32;
 
-/// `quality` 1–100, `fine`: Farben in voller Auflösung. `None`: durchsichtig oder kein gewöhnliches RGB-Bild.
-pub fn encode(doc: &Document, quality: u8, fine: bool) -> Result<Option<Vec<u8>>, String> {
-    let (w, h) = (doc.size.width as usize, doc.size.height as usize);
-    let (Ok(w16), Ok(h16)) = (u16::try_from(w), u16::try_from(h)) else { return Ok(None) };
+/// `quality` 1–100, `fine`: Farben in voller Auflösung, `size`: Größe der Datei, höchstens so groß wie das Bild.
+/// `None`: durchsichtig oder kein gewöhnliches RGB-Bild.
+pub fn encode(doc: &Document, quality: u8, fine: bool, size: (u32, u32)) -> Result<Option<Vec<u8>>, String> {
+    let full = (doc.size.width as usize, doc.size.height as usize);
+    let (Ok(w), Ok(h)) = (u16::try_from(size.0), u16::try_from(size.1)) else { return Ok(None) };
     if !crate::export::plain(doc) {
         return Ok(None);
     }
-    let block = if fine { 8 } else { 16 };
-    let interval = (w.div_ceil(block) * (ROWS / block)) as u16;
-    let mut out = vec![0xff, 0xd8];
-    let file = crate::export::one_line(doc, "jpg")?;
-    for (marker, whole) in segments(&file).0 {
+    let mut file = vec![0xff, 0xd8];
+    for (marker, whole) in segments(&crate::export::one_line(doc, "jpg")?).0 {
         if (0xe0..=0xef).contains(&marker) {
-            out.extend_from_slice(whole);
+            file.extend_from_slice(whole);
         }
     }
-    let mut count = 0;
-    let done = crate::export::stream(doc, 254.5 / 255.0, |rgb, _| {
+    let mut out = Writer { w, h, quality, fine, file, count: 0 };
+    let small = (usize::from(w), usize::from(h));
+    let done = if small == full {
+        crate::export::stream(doc, OPAQUE, |rgb, _| out.push(rgb))?
+    } else {
+        let mut shrink = crate::shrink::Shrink::new(full, small);
+        let drawn = crate::export::stream(doc, OPAQUE, |rgb, _| {
+            shrink.push(rgb);
+            Some(())
+        })?;
+        drawn && out.push(&shrink.finish()).is_some()
+    };
+    let mut file = out.file;
+    file.extend([0xff, 0xd9]);
+    Ok((done && out.count == usize::from(h).div_ceil(ROWS)).then_some(file))
+}
+
+/// Ab hier rundet die Deckkraft bei 8 Bit auf voll.
+const OPAQUE: f32 = 254.5 / 255.0;
+
+struct Writer {
+    w: u16,
+    h: u16,
+    quality: u8,
+    fine: bool,
+    file: Vec<u8>,
+    count: usize,
+}
+
+impl Writer {
+    /// Die nächsten Zeilen; bis auf die letzten immer ein Vielfaches von [`ROWS`].
+    fn push(&mut self, rgb: &[u8]) -> Option<()> {
+        let stride = usize::from(self.w) * 3;
         let strips: Vec<Vec<u8>> = rgb
-            .par_chunks(w * 3 * ROWS)
+            .par_chunks(stride * ROWS)
             .map(|rows| {
                 let mut file = Vec::with_capacity(rows.len() / 4 + 2048);
-                let mut e = Encoder::new(&mut file, quality);
-                e.set_sampling_factor(if fine { SamplingFactor::R_4_4_4 } else { SamplingFactor::R_4_2_0 });
-                e.encode(rows, w16, (rows.len() / (w * 3)) as u16, ColorType::Rgb).ok().map(|()| file)
+                let mut e = Encoder::new(&mut file, self.quality);
+                e.set_sampling_factor(if self.fine { SamplingFactor::R_4_4_4 } else { SamplingFactor::R_4_2_0 });
+                e.encode(rows, self.w, (rows.len() / stride) as u16, ColorType::Rgb).ok().map(|()| file)
             })
             .collect::<Option<_>>()?;
+        let out = &mut self.file;
         for strip in strips {
             let (head, scan) = segments(&strip);
-            if count == 0 {
+            if self.count == 0 {
+                let block = if self.fine { 8 } else { 16 };
+                let interval = (usize::from(self.w).div_ceil(block) * (ROWS / block)) as u16;
                 for (marker, whole) in head {
                     let at = out.len();
                     match marker {
@@ -48,19 +80,17 @@ pub fn encode(doc: &Document, quality: u8, fine: bool) -> Result<Option<Vec<u8>>
                     }
                     out.extend_from_slice(whole);
                     if marker == 0xc0 {
-                        out[at + 5..at + 7].copy_from_slice(&h16.to_be_bytes());
+                        out[at + 5..at + 7].copy_from_slice(&self.h.to_be_bytes());
                     }
                 }
             } else {
-                out.extend([0xff, 0xd0 + ((count - 1) % 8) as u8]);
+                out.extend([0xff, 0xd0 + ((self.count - 1) % 8) as u8]);
             }
             out.extend_from_slice(scan.strip_suffix(&[0xff, 0xd9])?);
-            count += 1;
+            self.count += 1;
         }
         Some(())
-    })?;
-    out.extend([0xff, 0xd9]);
-    Ok((done && count == h.div_ceil(ROWS)).then_some(out))
+    }
 }
 
 /// Abschnitte bis einschließlich „Start of Scan“ mit ihrer Kennung, dann die Bilddaten samt Ende-Marke.

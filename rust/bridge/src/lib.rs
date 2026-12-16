@@ -6,6 +6,7 @@
 pub mod engine;
 pub mod export;
 pub mod jpg;
+pub mod shrink;
 pub mod live;
 pub mod looks;
 pub mod png;
@@ -282,7 +283,7 @@ mod jni_api {
         }
     }
 
-    /// Schreibt das fertige Bild (`png`, `jpg`, `photo`) in die offene Datei `fd`. Blockiert. 0: Als `photo` geht es
+    /// Schreibt das fertige Bild (`png`, `jpg`, `photo`, `compact`) in die offene Datei `fd`. Blockiert. 0: Als JPG geht es
     /// nicht (durchsichtig), es wurde nichts geschrieben.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_export(mut env: JNIEnv, _c: JClass, fd: jint, ext: JString, quality: jint, date: JString, zone: JString) -> jboolean {

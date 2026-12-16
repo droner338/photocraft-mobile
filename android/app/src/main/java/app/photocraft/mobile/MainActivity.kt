@@ -568,11 +568,16 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         lifecycle.addObserver(obs)
         onDispose { lifecycle.removeObserver(obs) }
     }
+    var quick by remember { mutableStateOf(QuickSave.load(context)) }
+    fun chooseQuick(q: QuickSave) {
+        quick = q
+        QuickSave.store(context, q)
+    }
     fun quickSave() {
         saving = true
         scope.launch {
             lastAction = try {
-                withContext(Dispatchers.Default) { app.photocraft.mobile.quickSave(context) }
+                withContext(Dispatchers.Default) { app.photocraft.mobile.quickSave(context, quick) }
                 SAVED_MSG
             } catch (t: Throwable) {
                 "Fehler beim Speichern: ${t.message ?: t}"
@@ -692,10 +697,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             IconButton(onClick = { run("edit.redo", "{}") }, enabled = d.canRedo) { Icon(Icons.AutoMirrored.Outlined.Redo, "Wiederholen") }
             IconButton(onClick = { showLayers = true }) { Icon(Icons.Outlined.Layers, "Ebenen") }
             IconButton(onClick = { showExport = true }) { Icon(Icons.Outlined.Share, "Teilen / andere Formate") }
-            IconButton(onClick = { quickSave() }, enabled = !saving) {
-                if (saving) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                else Icon(Icons.Outlined.FileDownload, "In Galerie speichern")
-            }
+            DownloadButton(quick, saving, onChoose = { chooseQuick(it) }) { quickSave() }
         }
         Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
                 // Canvas: Rust zeichnet über Vulkan direkt in diese Fläche.
@@ -1145,7 +1147,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         crop = Rect(0f, 0f, d.width.toFloat(), d.height.toFloat())
         tool = Tool.Crop
     }, run = run)
-    if (showExport) ExportSheet(onDismiss = { showExport = false }) {
+    if (showExport) ExportSheet(quick, onQuick = { chooseQuick(it) }, onDismiss = { showExport = false }) {
         when (it) {
             "Geteilt" -> shareWaiting = true // Popup erst nach der Rückkehr aus der Teilen-Auswahl
             "In Galerie gespeichert", "Gespeichert" -> lastAction = SAVED_MSG

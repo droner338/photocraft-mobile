@@ -9,18 +9,31 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -31,8 +44,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
@@ -51,17 +67,32 @@ enum class ExportFormat(val ext: String, val mime: String, val label: String) {
     Psd("psd", "image/vnd.adobe.photoshop", "PSD (mit Ebenen)"),
 }
 
+/** Was der Download-Knopf speichert; `mode` versteht [NativeEngine.export]. Durchsichtige Bilder werden immer ein PNG in voller Größe. */
+enum class QuickSave(val mode: String, val quality: Int, val label: String, val hint: String) {
+    Compact("compact", 12, "Kompakt", "Kleine Datei, bis 9 Megapixel, höchste JPG-Qualität"),
+    Full("photo", 11, "Volle Auflösung", "So groß wie das Original, größere Datei");
+
+    companion object {
+        private fun prefs(context: Context) = context.getSharedPreferences("einstellungen", Context.MODE_PRIVATE)
+
+        /** Gemerkte Wahl; anfangs [Compact]. */
+        fun load(context: Context) = entries.firstOrNull { it.mode == prefs(context).getString("download", null) } ?: Compact
+
+        fun store(context: Context, choice: QuickSave) = prefs(context).edit().putString("download", choice.mode).apply()
+    }
+}
+
 /** Eindeutiger Name für jede gespeicherte Kopie, damit sie nie wie das Original heißt. */
 private fun copyName(now: Date = Date()) = "PhotoCraft_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(now)
 
 /**
  * Schreibt das fertige Bild in die offene Datei. Es bekommt das heutige Datum: Mit dem des Ursprungsbilds
- * würde die Galerie die Kopie bei den alten Bildern einsortieren. `photo`: nur, wenn JPG das Bild ohne Verlust von
+ * würde die Galerie die Kopie bei den alten Bildern einsortieren. Mit `quick` nur, wenn JPG das Bild ohne Verlust von
  * Durchsichtigkeit fassen kann; sonst kommt `false` und die Datei bleibt leer.
  */
-private fun exportTo(out: ParcelFileDescriptor, format: ExportFormat, quality: Int, photo: Boolean = false, now: Date = Date()): Boolean {
+private fun exportTo(out: ParcelFileDescriptor, format: ExportFormat, quality: Int, quick: QuickSave? = null, now: Date = Date()): Boolean {
     val zone = SimpleDateFormat("XXX", Locale.ROOT).format(now).let { if (it == "Z") "+00:00" else it }
-    return NativeEngine.export(out.fd, if (photo) "photo" else format.ext, quality, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(now), zone)
+    return NativeEngine.export(out.fd, quick?.mode ?: format.ext, quality, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(now), zone)
 }
 
 /** Schreibt das Dokument in den Cache und gibt die Datei zurück. Blockiert. */
@@ -86,8 +117,8 @@ private fun shareFile(context: Context, file: File, format: ExportFormat) {
     context.startActivity(Intent.createChooser(send, "Bild teilen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
-/** Legt das Bild als neue Datei unter „Bilder/PhotoCraft“ ab; vorhandene Bilder bleiben unberührt (ohne Speicherberechtigung, ab Android 10). `photo` siehe [exportTo]. Blockiert. */
-private fun saveToGallery(context: Context, format: ExportFormat, quality: Int, photo: Boolean = false): Boolean {
+/** Legt das Bild als neue Datei unter „Bilder/PhotoCraft“ ab; vorhandene Bilder bleiben unberührt (ohne Speicherberechtigung, ab Android 10). `quick` siehe [exportTo]. Blockiert. */
+private fun saveToGallery(context: Context, format: ExportFormat, quality: Int, quick: QuickSave? = null): Boolean {
     val values = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, "${copyName()}.${format.ext}")
         put(MediaStore.Images.Media.MIME_TYPE, format.mime)
@@ -97,7 +128,7 @@ private fun saveToGallery(context: Context, format: ExportFormat, quality: Int, 
     val resolver = context.contentResolver
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("Galerie nicht erreichbar")
     try {
-        val written = (resolver.openFileDescriptor(uri, "w") ?: error("Galerie nicht erreichbar")).use { exportTo(it, format, quality, photo) }
+        val written = (resolver.openFileDescriptor(uri, "w") ?: error("Galerie nicht erreichbar")).use { exportTo(it, format, quality, quick) }
         if (!written) {
             resolver.delete(uri, null, null) // nur der eben angelegte, leere Eintrag
             return false
@@ -112,21 +143,50 @@ private fun saveToGallery(context: Context, format: ExportFormat, quality: Int, 
     }
 }
 
-/** Stufe, ab der man einem Foto auch vergrößert kaum etwas ansieht, bei einem Bruchteil der Größe von PNG. */
-private const val PHOTO_QUALITY = 11
-
 /** Download-Knopf: aktuelles Bild ohne Rückfrage unter „Bilder/PhotoCraft“ speichern, als JPG oder, wenn es durchsichtige Stellen hat, als PNG. Blockiert. */
-fun quickSave(context: Context) {
-    if (!saveToGallery(context, ExportFormat.Jpg, PHOTO_QUALITY, photo = true)) saveToGallery(context, ExportFormat.Png, 12)
+fun quickSave(context: Context, choice: QuickSave) {
+    if (!saveToGallery(context, ExportFormat.Jpg, choice.quality, choice)) saveToGallery(context, ExportFormat.Png, 12)
+}
+
+/** Download-Knopf: antippen speichert sofort, gedrückt halten wechselt, was er speichert. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun DownloadButton(choice: QuickSave, saving: Boolean, onChoose: (QuickSave) -> Unit, onSave: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    Box(
+        Modifier.size(48.dp).clip(CircleShape).combinedClickable(
+            enabled = !saving, role = Role.Button,
+            onLongClickLabel = "Größe wählen", onLongClick = { menu = true }, onClick = onSave,
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (saving) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+        else Icon(Icons.Outlined.FileDownload, "In Galerie speichern")
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            Text("Download-Knopf speichert", Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
+            QuickSave.entries.forEach { q ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(q.label)
+                            Text(q.hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    },
+                    leadingIcon = { RadioButton(selected = q == choice, onClick = null) },
+                    onClick = { menu = false; onChoose(q) },
+                )
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ExportSheet(onDismiss: () -> Unit, onResult: (String) -> Unit) {
+fun ExportSheet(quick: QuickSave, onQuick: (QuickSave) -> Unit, onDismiss: () -> Unit, onResult: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var format by rememberSaveable { mutableStateOf(ExportFormat.Jpg) }
-    var quality by remember { mutableFloatStateOf(PHOTO_QUALITY.toFloat()) }
+    var quality by remember { mutableFloatStateOf(QuickSave.Full.quality.toFloat()) }
     var busy by remember { mutableStateOf(false) }
 
     fun whileBusy(action: String, block: suspend () -> Unit) {
@@ -180,6 +240,12 @@ fun ExportSheet(onDismiss: () -> Unit, onResult: (String) -> Unit) {
             }
             OutlinedButton(onClick = { saveAs.launch("${copyName()}.${format.ext}") }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Als Datei speichern …") }
             if (busy) Text("Exportiere …", style = MaterialTheme.typography.bodySmall)
+            HorizontalDivider()
+            Text("Download-Knopf oben rechts", style = MaterialTheme.typography.titleSmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                QuickSave.entries.forEach { q -> FilterChip(selected = quick == q, onClick = { onQuick(q) }, label = { Text(q.label) }) }
+            }
+            Text("${quick.hint}. Auch durch Gedrückthalten des Knopfs zu ändern.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
