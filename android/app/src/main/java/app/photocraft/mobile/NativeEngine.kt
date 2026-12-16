@@ -60,7 +60,7 @@ object NativeEngine {
     external fun warm()
 
     /** Schreibt das fertige Bild ([ext] png oder jpg) mit neuem Aufnahmedatum in die offene Datei [fd]. Blockiert. */
-    external fun export(fd: Int, ext: String, quality: Int, date: String, zone: String)
+    external fun export(fd: Int, ext: String, quality: Int, date: String, zone: String): Boolean
 
     external fun clearPreview()
 

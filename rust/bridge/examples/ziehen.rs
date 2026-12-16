@@ -90,7 +90,7 @@ fn main() {
         }
         for ext in ["png", "jpg"] {
             let t = Instant::now();
-            let b = stage.export(&s, ext, Some(12.0), "2026:12:16 10:20:30", "+01:00").unwrap();
+            let b = stage.export(&s, ext, Some(12.0), "2026:12:16 10:20:30", "+01:00").unwrap().unwrap();
             println!("Export {ext}: {} ms, {} KB", t.elapsed().as_millis(), b.len() >> 10);
             std::fs::write(format!("{out}/zug-{above}.{ext}"), b).unwrap();
             if above { engine::query(&mut s, "file.saveACopy", &json!({"path":format!("{out}/alt.{ext}"),"quality":12}).to_string()).unwrap(); }

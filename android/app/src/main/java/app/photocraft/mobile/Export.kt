@@ -56,11 +56,12 @@ private fun copyName(now: Date = Date()) = "PhotoCraft_" + SimpleDateFormat("yyy
 
 /**
  * Schreibt das fertige Bild in die offene Datei. Es bekommt das heutige Datum: Mit dem des Ursprungsbilds
- * würde die Galerie die Kopie bei den alten Bildern einsortieren.
+ * würde die Galerie die Kopie bei den alten Bildern einsortieren. `photo`: nur, wenn JPG das Bild ohne Verlust von
+ * Durchsichtigkeit fassen kann; sonst kommt `false` und die Datei bleibt leer.
  */
-private fun exportTo(out: ParcelFileDescriptor, format: ExportFormat, quality: Int, now: Date = Date()) {
+private fun exportTo(out: ParcelFileDescriptor, format: ExportFormat, quality: Int, photo: Boolean = false, now: Date = Date()): Boolean {
     val zone = SimpleDateFormat("XXX", Locale.ROOT).format(now).let { if (it == "Z") "+00:00" else it }
-    NativeEngine.export(out.fd, format.ext, quality, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(now), zone)
+    return NativeEngine.export(out.fd, if (photo) "photo" else format.ext, quality, SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.ROOT).format(now), zone)
 }
 
 /** Schreibt das Dokument in den Cache und gibt die Datei zurück. Blockiert. */
@@ -85,8 +86,8 @@ private fun shareFile(context: Context, file: File, format: ExportFormat) {
     context.startActivity(Intent.createChooser(send, "Bild teilen").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
-/** Legt das Bild als neue Datei unter „Bilder/PhotoCraft“ ab; vorhandene Bilder bleiben unberührt (ohne Speicherberechtigung, ab Android 10). Blockiert. */
-private fun saveToGallery(context: Context, format: ExportFormat, quality: Int) {
+/** Legt das Bild als neue Datei unter „Bilder/PhotoCraft“ ab; vorhandene Bilder bleiben unberührt (ohne Speicherberechtigung, ab Android 10). `photo` siehe [exportTo]. Blockiert. */
+private fun saveToGallery(context: Context, format: ExportFormat, quality: Int, photo: Boolean = false): Boolean {
     val values = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, "${copyName()}.${format.ext}")
         put(MediaStore.Images.Media.MIME_TYPE, format.mime)
@@ -96,19 +97,27 @@ private fun saveToGallery(context: Context, format: ExportFormat, quality: Int) 
     val resolver = context.contentResolver
     val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("Galerie nicht erreichbar")
     try {
-        (resolver.openFileDescriptor(uri, "w") ?: error("Galerie nicht erreichbar")).use { exportTo(it, format, quality) }
+        val written = (resolver.openFileDescriptor(uri, "w") ?: error("Galerie nicht erreichbar")).use { exportTo(it, format, quality, photo) }
+        if (!written) {
+            resolver.delete(uri, null, null) // nur der eben angelegte, leere Eintrag
+            return false
+        }
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
+        return true
     } catch (t: Throwable) {
         resolver.delete(uri, null, null)
         throw t
     }
 }
 
-/** Download-Knopf: aktuelles Bild ohne Rückfrage als PNG unter „Bilder/PhotoCraft“ speichern. Blockiert. */
-fun quickSavePng(context: Context) {
-    saveToGallery(context, ExportFormat.Png, 12)
+/** Stufe, ab der man einem Foto auch vergrößert kaum etwas ansieht, bei einem Bruchteil der Größe von PNG. */
+private const val PHOTO_QUALITY = 11
+
+/** Download-Knopf: aktuelles Bild ohne Rückfrage unter „Bilder/PhotoCraft“ speichern, als JPG oder, wenn es durchsichtige Stellen hat, als PNG. Blockiert. */
+fun quickSave(context: Context) {
+    if (!saveToGallery(context, ExportFormat.Jpg, PHOTO_QUALITY, photo = true)) saveToGallery(context, ExportFormat.Png, 12)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -117,7 +126,7 @@ fun ExportSheet(onDismiss: () -> Unit, onResult: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var format by rememberSaveable { mutableStateOf(ExportFormat.Jpg) }
-    var quality by remember { mutableFloatStateOf(12f) }
+    var quality by remember { mutableFloatStateOf(PHOTO_QUALITY.toFloat()) }
     var busy by remember { mutableStateOf(false) }
 
     fun whileBusy(action: String, block: suspend () -> Unit) {
@@ -155,8 +164,8 @@ fun ExportSheet(onDismiss: () -> Unit, onResult: (String) -> Unit) {
             }
             Text(
                 when (format) {
-                    ExportFormat.Jpg -> "Kleinste Datei, ohne Transparenz und Ebenen."
-                    ExportFormat.Png -> "Verlustfrei, mit Transparenz, ohne Ebenen."
+                    ExportFormat.Jpg -> "Kleine Datei, ohne Transparenz und Ebenen."
+                    ExportFormat.Png -> "Verlustfrei, mit Transparenz, ohne Ebenen. Bei Fotos sehr große Dateien."
                     ExportFormat.Psd -> "Alle Ebenen, Masken, Texte und Korrekturen bleiben erhalten."
                 },
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,

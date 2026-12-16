@@ -2,24 +2,92 @@
 
 use std::sync::Arc;
 
-use photocraft_doc::Document;
+use photocraft_doc::Rect;
+use photocraft_compose::{Buffer, RenderBandsError};
+use photocraft_doc::{ColorMode, Document};
+use rayon::prelude::*;
 
-/// `date` als `JJJJ:MM:TT hh:mm:ss`, `zone` als `+01:00`.
-pub fn encode(doc: &Document, ext: &str, quality: Option<f64>, date: &str, zone: &str) -> Result<Vec<u8>, String> {
+/// `date` als `JJJJ:MM:TT hh:mm:ss`, `zone` als `+01:00`. `ext` `photo`: JPG, wenn dabei nichts verloren geht, was
+/// JPG nicht kann (Durchsichtigkeit, mehr als 8 Bit); sonst kommt `None`.
+pub fn encode(doc: &Document, ext: &str, quality: Option<f64>, date: &str, zone: &str) -> Result<Option<Vec<u8>>, String> {
     let mut doc = Document::clone(doc);
     doc.metadata.exif = Some(Arc::new(restamp(doc.metadata.exif.as_deref().map(Vec::as_slice), date, zone)));
     if ext == "png" {
         if let Some(bytes) = crate::png::encode(&doc)? {
+            return Ok(Some(bytes));
+        }
+    }
+    let quality = quality.map(|q| (photocraft_engine::file_cmds::jpeg_quality(q), q >= 11.0));
+    if let ("photo" | "jpg", Some((q, fine))) = (ext, quality) {
+        let bytes = crate::jpg::encode(&doc, q, fine)?;
+        if bytes.is_some() || ext == "photo" {
             return Ok(bytes);
         }
     }
     let mut opts = photocraft_io::ExportOptions::default();
     photocraft_io::apply_file_encoding(&doc, &mut opts.encode);
     opts.encode.png_compression = photocraft_codecs::PngCompression::Fast;
-    if let Some(q) = quality {
-        opts.encode.jpeg_quality = photocraft_engine::file_cmds::jpeg_quality(q);
+    if let Some((q, fine)) = quality {
+        opts.encode.jpeg_quality = q;
+        opts.encode.jpeg_chroma_subsampling = !fine;
     }
-    photocraft_io::export(&doc, ext, &opts).map(|r| r.bytes).map_err(|e| e.to_string())
+    photocraft_io::export(&doc, ext, &opts).map(|r| Some(r.bytes)).map_err(|e| e.to_string())
+}
+
+/// Gewöhnliches 8-Bit-RGB-Bild?
+pub fn plain(doc: &Document) -> bool {
+    doc.mode == ColorMode::Rgb && doc.depth == photocraft_color::SampleType::U8
+}
+
+/// Leeres, nur eine Zeile hohes Bild mit denselben Zusatzangaben, von der Engine geschrieben.
+pub fn one_line(doc: &Document, ext: &str) -> Result<Vec<u8>, String> {
+    let mut line = Document::clone(doc);
+    line.size.height = 1;
+    line.selection = None;
+    line.channels.clear();
+    let white = photocraft_doc::Surface::with_default(doc.pixel_format(), &[1.0; 4]);
+    line.layers = vec![photocraft_doc::Layer::new("", photocraft_doc::LayerContent::Raster(white))].into();
+    photocraft_io::export(&line, ext, &photocraft_io::ExportOptions::default()).map(|r| r.bytes).map_err(|e| e.to_string())
+}
+
+/// Zeichnet das Bild streifenweise und gibt jeden Streifen als RGB an `pack`, das nebenher auf einem eigenen Faden
+/// läuft. `false`: Das Bild ist nicht überall mindestens `opaque` deckend, oder `pack` hat aufgegeben.
+pub fn stream(doc: &Document, opaque: f32, mut pack: impl FnMut(&[u8], Rect) -> Option<()> + Send) -> Result<bool, String> {
+    let w = doc.size.width as usize;
+    std::thread::scope(|scope| {
+        // Höchstens zwei Streifen warten, damit nie viel vom Bild doppelt im Speicher liegt.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Buffer>(2);
+        let packer = std::thread::Builder::new()
+            .name("pc-export".into())
+            .spawn_scoped(scope, move || {
+                for band in rx {
+                    let rect = band.rect;
+                    let mut rgb = vec![0u8; w * 3 * rect.height() as usize];
+                    let solid = rgb.par_chunks_mut(w * 3).zip(band.px.par_chunks(w)).map(|(to, from)| {
+                        for (t, p) in to.as_chunks_mut::<3>().0.iter_mut().zip(from) {
+                            *t = [p[0], p[1], p[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        }
+                        from.iter().all(|p| p[3] >= opaque)
+                    });
+                    if !solid.reduce(|| true, |a, b| a && b) {
+                        return None;
+                    }
+                    drop(band);
+                    pack(&rgb, rect)?;
+                }
+                Some(())
+            })
+            .map_err(|e| e.to_string())?;
+        let drawn = photocraft_compose::try_render_bands(doc, doc.bounds(), 0, |band: Buffer| {
+            tx.send(band).map_err(|_| ()) // der Packer hat aufgehört
+        });
+        drop(tx);
+        let packed = packer.join().map_err(|_| "Bild ließ sich nicht packen".to_string())?;
+        match drawn {
+            Err(RenderBandsError::Allocation(e)) => Err(format!("Zu wenig Speicher beim Speichern: {e:?}")),
+            _ => Ok(packed.is_some()),
+        }
+    })
 }
 
 const ASCII: u16 = 2;

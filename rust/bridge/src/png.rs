@@ -2,11 +2,8 @@
 //! packen die übrigen Kerne schon die fertigen Streifen. Die Bildpunkte sind dieselben wie beim Export der Engine;
 //! Kopf und Zusatzangaben (Farbprofil, Auflösung, EXIF …) schreibt sie selbst.
 
-use std::sync::mpsc::sync_channel;
-
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
-use photocraft_compose::Buffer;
-use photocraft_doc::{ColorMode, Document};
+use photocraft_doc::Document;
 use rayon::prelude::*;
 
 /// So viele Bildpunkt-Bytes werden unabhängig voneinander gepackt.
@@ -14,79 +11,43 @@ const PART: usize = 1 << 20;
 
 /// `None`: Das Bild ist durchsichtig, hat andere Farben oder mehr als 8 Bit – dann macht es die Engine.
 pub fn encode(doc: &Document) -> Result<Option<Vec<u8>>, String> {
-    if doc.mode != ColorMode::Rgb || doc.depth != photocraft_color::SampleType::U8 {
+    if !crate::export::plain(doc) {
         return Ok(None);
     }
-    let Some((head, tail)) = frame(doc)? else { return Ok(None) };
-    let (w, h) = (doc.size.width as usize, doc.size.height as usize);
-    let stride = w * 3;
-    std::thread::scope(|scope| {
-        // Höchstens zwei Streifen warten, damit nie viel vom Bild doppelt im Speicher liegt.
-        let (tx, rx) = sync_channel::<Buffer>(2);
-        let packer = std::thread::Builder::new()
-            .name("pc-png".into())
-            .spawn_scoped(scope, move || {
-                let mut out = head;
-                let mut sum = 1u32;
-                let mut above = vec![0; stride];
-                for band in rx {
-                    let rect = band.rect;
-                    let rows = rect.height() as usize;
-                    let mut rgb = vec![0u8; stride * rows];
-                    let opaque = rgb.par_chunks_mut(stride).zip(band.px.par_chunks(w)).map(|(to, from)| {
-                        for (t, p) in to.as_chunks_mut::<3>().0.iter_mut().zip(from) {
-                            *t = [p[0], p[1], p[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                        }
-                        from.iter().all(|p| p[3] >= 1.0)
-                    });
-                    if !opaque.reduce(|| true, |a, b| a && b) {
-                        return None;
-                    }
-                    drop(band);
-                    let end = rect.y1 as usize == h;
-                    let per = (PART / stride).max(1);
-                    let count = rows.div_ceil(per);
-                    let parts: Vec<_> = (0..count)
-                        .into_par_iter()
-                        .map(|i| {
-                            let from = i * per;
-                            let before = if from == 0 { &above[..] } else { &rgb[(from - 1) * stride..from * stride] };
-                            pack(&rgb[from * stride..(from + per).min(rows) * stride], before, stride, end && i + 1 == count)
-                        })
-                        .collect::<Option<_>>()?;
-                    for (i, (z, adler, len)) in parts.into_iter().enumerate() {
-                        let first = rect.y0 == 0 && i == 0;
-                        sum = combine(sum, adler, len);
-                        let close = (end && i + 1 == count).then(|| sum.to_be_bytes());
-                        chunk(&mut out, b"IDAT", &[if first { &[0x78, 0x01][..] } else { &[] }, &z, close.as_ref().map_or(&[][..], |c| c)]);
-                    }
-                    above.copy_from_slice(&rgb[(rows - 1) * stride..]);
-                }
-                out.extend_from_slice(&tail);
-                Some(out)
+    let Some((mut out, tail)) = frame(doc)? else { return Ok(None) };
+    let h = doc.size.height as usize;
+    let stride = doc.size.width as usize * 3;
+    let mut sum = 1u32;
+    let mut above = vec![0; stride];
+    let done = crate::export::stream(doc, 1.0, |rgb, rect| {
+        let rows = rect.height() as usize;
+        let end = rect.y1 as usize == h;
+        let per = (PART / stride).max(1);
+        let count = rows.div_ceil(per);
+        let parts: Vec<_> = (0..count)
+            .into_par_iter()
+            .map(|i| {
+                let from = i * per;
+                let before = if from == 0 { &above[..] } else { &rgb[(from - 1) * stride..from * stride] };
+                pack(&rgb[from * stride..(from + per).min(rows) * stride], before, stride, end && i + 1 == count)
             })
-            .map_err(|e| e.to_string())?;
-        let drawn = photocraft_compose::try_render_bands(doc, doc.bounds(), 0, |band: Buffer| {
-            tx.send(band).map_err(|_| ()) // der Packer hat aufgehört: nicht deckend
-        });
-        drop(tx);
-        let packed = packer.join().map_err(|_| "PNG ließ sich nicht packen".to_string())?;
-        match drawn {
-            Err(photocraft_compose::RenderBandsError::Allocation(e)) => Err(format!("Zu wenig Speicher beim Speichern: {e:?}")),
-            _ => Ok(packed),
+            .collect::<Option<_>>()?;
+        for (i, (z, adler, len)) in parts.into_iter().enumerate() {
+            let first = rect.y0 == 0 && i == 0;
+            sum = combine(sum, adler, len);
+            let close = (end && i + 1 == count).then(|| sum.to_be_bytes());
+            chunk(&mut out, b"IDAT", &[if first { &[0x78, 0x01][..] } else { &[] }, &z, close.as_ref().map_or(&[][..], |c| c)]);
         }
-    })
+        above.copy_from_slice(&rgb[(rows - 1) * stride..]);
+        Some(())
+    })?;
+    out.extend_from_slice(&tail);
+    Ok(done.then_some(out))
 }
 
 /// Alles vor und nach den Bilddaten, aus einem leeren, nur eine Zeile hohen Dokument mit denselben Angaben.
 fn frame(doc: &Document) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
-    let mut line = Document::clone(doc);
-    line.size.height = 1;
-    line.selection = None;
-    line.channels.clear();
-    let white = photocraft_doc::Surface::with_default(doc.pixel_format(), &[1.0; 4]);
-    line.layers = vec![photocraft_doc::Layer::new("", photocraft_doc::LayerContent::Raster(white))].into();
-    let file = photocraft_io::export(&line, "png", &photocraft_io::ExportOptions::default()).map_err(|e| e.to_string())?.bytes;
+    let file = crate::export::one_line(doc, "png")?;
     let (mut head, mut tail) = (file.get(..8).unwrap_or_default().to_vec(), Vec::new());
     let (mut at, mut data) = (8, false);
     while let Some(len) = file.get(at..at + 4) {

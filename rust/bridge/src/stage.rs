@@ -350,8 +350,8 @@ impl Stage {
         engine::query(&mut fresh(full), id, &p.to_string())
     }
 
-    /// Fertige Bilddatei (`png` oder `jpg`) mit neuem Aufnahmedatum.
-    pub fn export(&mut self, main: &Session, ext: &str, quality: Option<f64>, date: &str, zone: &str) -> Result<Vec<u8>, String> {
+    /// Fertige Bilddatei (`png`, `jpg` oder `photo`) mit neuem Aufnahmedatum, siehe [`crate::export::encode`].
+    pub fn export(&mut self, main: &Session, ext: &str, quality: Option<f64>, date: &str, zone: &str) -> Result<Option<Vec<u8>>, String> {
         let doc = current(main)?.0;
         let full = if self.has_unbaked(&doc) { Arc::new(self.finished(&doc)?) } else { doc };
         crate::export::encode(&full, ext, quality, date, zone)

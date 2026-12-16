@@ -29,7 +29,7 @@ Die SHA-256-Prüfsumme jeder APK steht in den Release-Notizen.
 - Textebenen mit eigenen Schriften (TTF/OTF laden) (auch als ZIP), Deckkraft, Fett/Kursiv/Unterstrichen/Durchgestrichen; Text mit dem Finger verschieben, drehen, vergrößern und breiter ziehen, mit Einrasten und Hilfslinien
 - Auch für sehr große Fotos (bis 150 Megapixel getestet)
 - Rückgängig/Wiederholen
-- Export als JPG, PNG oder PSD; Teilen, in Galerie speichern
+- Export als JPG, PNG oder PSD; Teilen, in Galerie speichern (Fotos als JPG, Bilder mit durchsichtigen Stellen als PNG)
 - Automatische Sicherung, wenn Android die App im Hintergrund beendet
 
 ## Aufbau

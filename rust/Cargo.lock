@@ -3311,6 +3311,7 @@ dependencies = [
  "flate2",
  "image",
  "jni",
+ "jpeg-encoder",
  "ndk",
  "photocraft-color",
  "photocraft-compose",

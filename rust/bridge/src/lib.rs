@@ -5,6 +5,7 @@
 
 pub mod engine;
 pub mod export;
+pub mod jpg;
 pub mod live;
 pub mod looks;
 pub mod png;
@@ -67,7 +68,7 @@ mod jni_api {
 
     use jni::JNIEnv;
     use jni::objects::{JByteArray, JClass, JObject, JString};
-    use jni::sys::{jfloat, jint, jintArray, jstring};
+    use jni::sys::{jboolean, jfloat, jint, jintArray, jstring};
 
     use crate::engine;
     use crate::render::{self, Cmd};
@@ -281,23 +282,29 @@ mod jni_api {
         }
     }
 
-    /// Schreibt das fertige Bild (`png`, `jpg`) in die offene Datei `fd`. Blockiert.
+    /// Schreibt das fertige Bild (`png`, `jpg`, `photo`) in die offene Datei `fd`. Blockiert. 0: Als `photo` geht es
+    /// nicht (durchsichtig), es wurde nichts geschrieben.
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_export(mut env: JNIEnv, _c: JClass, fd: jint, ext: JString, quality: jint, date: JString, zone: JString) {
+    pub extern "system" fn Java_app_photocraft_mobile_NativeEngine_export(mut env: JNIEnv, _c: JClass, fd: jint, ext: JString, quality: jint, date: JString, zone: JString) -> jboolean {
         use std::io::Write;
         use std::os::fd::BorrowedFd;
         let (ext, date, zone) = (string(&mut env, &ext), string(&mut env, &date), string(&mut env, &zone));
         let start = Instant::now();
         let result = engine::run(move |s| STAGE.with_borrow_mut(|st| st.export(s, &ext, Some(f64::from(quality)), &date, &zone))).and_then(|r| r).and_then(|bytes| {
+            let Some(bytes) = bytes else { return Ok(false) };
             let ready = start.elapsed().as_millis();
             // SAFETY: Kotlin hält die Datei offen, bis dieser Aufruf zurückkehrt.
             let file = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| e.to_string())?;
             std::fs::File::from(file).write_all(&bytes).map_err(|e| e.to_string())?;
             crate::logcat(4, &format!("Speichern: {ready} ms gerechnet, {} ms gesamt, {} MB", start.elapsed().as_millis(), bytes.len() >> 20));
-            Ok(())
+            Ok(true)
         });
-        if let Err(e) = result {
-            throw(&mut env, &e);
+        match result {
+            Ok(written) => u8::from(written),
+            Err(e) => {
+                throw(&mut env, &e);
+                0
+            }
         }
     }
 

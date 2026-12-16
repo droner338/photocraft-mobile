@@ -572,7 +572,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
         saving = true
         scope.launch {
             lastAction = try {
-                withContext(Dispatchers.Default) { quickSavePng(context) }
+                withContext(Dispatchers.Default) { app.photocraft.mobile.quickSave(context) }
                 SAVED_MSG
             } catch (t: Throwable) {
                 "Fehler beim Speichern: ${t.message ?: t}"
@@ -694,7 +694,7 @@ private fun EditorScreen(incoming: Uri?, onIncomingTaken: () -> Unit) {
             IconButton(onClick = { showExport = true }) { Icon(Icons.Outlined.Share, "Teilen / andere Formate") }
             IconButton(onClick = { quickSave() }, enabled = !saving) {
                 if (saving) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-                else Icon(Icons.Outlined.FileDownload, "Als PNG speichern")
+                else Icon(Icons.Outlined.FileDownload, "In Galerie speichern")
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
