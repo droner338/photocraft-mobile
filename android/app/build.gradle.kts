@@ -22,8 +22,8 @@ android {
         applicationId = "app.photocraft.mobile"
         minSdk = 29
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.6.0"
+        versionCode = 11
+        versionName = "1.7.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
